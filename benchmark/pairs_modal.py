@@ -49,9 +49,7 @@ def read_shard(path: str, rows: list[int], out: str):
 
 
 @app.function(image=image, volumes={"/data": volume}, timeout=7200, cpu=4, memory=65536)
-def prepare(
-    years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main", limit: int = 40000, families: bool = False
-):
+def prepare(years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main", limit: int = 40000):
     import sys
 
     import numpy as np
@@ -59,7 +57,7 @@ def prepare(
     from huggingface_hub import hf_hub_download
 
     sys.path.insert(0, "/repo/benchmark")
-    from timing import choose_families, choose_pairs
+    from timing import choose_pairs
 
     for net in ("ncedc", "scedc"):
         parts = [
@@ -80,10 +78,7 @@ def prepare(
         xyz = np.c_[d.event_latitude * 111.19, east, d.event_depth_km].astype(float)
         sensor = d.network + "." + d.station + "." + d.location.fillna("") + "." + d.instrument
         rng = np.random.default_rng(0)
-        if families:
-            pairs = choose_families(xyz, sensor, d.event_id, rng, hubs=limit // 40)
-        else:
-            pairs = choose_pairs(xyz, sensor, d.event_id, rng, limit=limit)
+        pairs = choose_pairs(xyz, sensor, d.event_id, rng, limit=limit)
         keep = np.unique(pairs)
         table = d.loc[keep].assign(sensor=sensor[keep], cell=(xyz[keep, 0] // 10).astype(int).astype(str))
         table["cell"] = net + table["cell"] + "_" + (xyz[keep, 1] // 10).astype(int).astype(str)
@@ -131,7 +126,7 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
         advantage,
         aic_pick,
         bandpass,
-        family_reference,
+        borrowed,
         match,
         summary,
         take,
@@ -212,33 +207,36 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
             snr.append((take(f, p, 200).std((1, 2)) / take(f, p - 250, 200).std((1, 2)).clamp_min(1e-12)).cpu())
         snr = torch.cat(snr).numpy()
         for k in "PS":
-            jitter = (torch.rand(2, 2, len(pairs), generator=rng).double() - 0.5) * 60  # up to 0.3 s either way
-            measured = []
-            for b, band in enumerate(BANDS):
-                got = []
-                for at in range(0, len(pairs), 128):
-                    i, j = torch.from_numpy(pairs[at : at + 128]).T
-                    channels = [0] if k == "P" else [1, 2]
-                    one, two = (bandpass(torch.from_numpy(np.array(wave[q.numpy()], np.float32)).to(gpu)[:, channels],
-                                         *band) for q in (i, j))  # fmt: skip
-                    ca = (human[k][i] + jitter[b, 0, at : at + 128]).round().long().to(gpu)
-                    cb = (human[k][j] + jitter[b, 1, at : at + 128]).round().long().to(gpu)
-                    length = torch.full((len(i),), 200, device=gpu)
-                    if k == "P":  # stop before S arrives
-                        gap = torch.minimum(human["S"][i] - human["P"][i], human["S"][j] - human["P"][j]).to(gpu)
-                        length = (50 + 0.8 * gap).clamp(130, 200).long()
-                    got.append(torch.stack([v.double() for v in match(one, two, ca, cb, 50, length)]).cpu())
-                measured.append(torch.cat(got, 1))
-            (d1, c1, m1), (d2, c2, m2) = measured
-            good = (torch.minimum(c1, c2) >= MIN_CC) & (torch.minimum(m1, m2) >= RIVAL)
-            agree = (d1 - d2).abs() <= AGREE
-            use = (good & agree).numpy()
-            delay = ((d1 + d2) / 2)[use]
-            i, j = pairs[use].T
+
+            def compare(two_sets, load):
+                """Delay, and whether the match is good and both bands agree, for pairs of records."""
+                jitter = (torch.rand(2, 2, len(two_sets), generator=rng).double() - 0.5) * 60  # up to 0.3 s either way
+                measured = []
+                for b, band in enumerate(BANDS):
+                    got = []
+                    for at in range(0, len(two_sets), 256):
+                        i, j = torch.from_numpy(two_sets[at : at + 256]).T
+                        channels = [0] if k == "P" else [1, 2]
+                        one, two = (bandpass(load(q)[:, channels], *band) for q in (i, j))
+                        ca = (human[k][i] + jitter[b, 0, at : at + 256]).round().long().to(gpu)
+                        cb = (human[k][j] + jitter[b, 1, at : at + 256]).round().long().to(gpu)
+                        length = torch.full((len(i),), 200, device=gpu)
+                        if k == "P":  # stop before S arrives
+                            gap = torch.minimum(human["S"][i] - human["P"][i], human["S"][j] - human["P"][j]).to(gpu)
+                            length = (50 + 0.8 * gap).clamp(130, 200).long()
+                        got.append(torch.stack([v.double() for v in match(one, two, ca, cb, 50, length)]).cpu())
+                    measured.append(torch.cat(got, 1))
+                (d1, c1, m1), (d2, c2, m2) = measured
+                good = (torch.minimum(c1, c2) >= MIN_CC) & (torch.minimum(m1, m2) >= RIVAL)
+                return (d1 + d2) / 2, (good & ((d1 - d2).abs() <= AGREE)).numpy(), (d1 - d2) / 100
+
+            d, ok, gap = compare(pairs, lambda q: torch.from_numpy(np.array(wave[q.numpy()], np.float32)).to(gpu))  # noqa: B023
+            tried, used_pairs, delay, gap = len(pairs), pairs[ok], d[ok], gap[ok]
+            i, j = used_pairs.T
             errors = {n: ((v[j] - v[i] - delay) / 100).numpy() for n, v in picks[k].items()}
             cell = table["cell"].to_numpy()[i]
-            base = dict(network=net, phase=k, pairs=len(pairs), good=int(good.sum()), used=int(use.sum()),
-                        cells=int(len(np.unique(cell))), band_disagreement_s=float((d1 - d2)[use].std() / 100))  # fmt: skip
+            base = dict(network=net, phase=k, compared=tried, used=len(used_pairs), cells=len(np.unique(cell)),
+                        band_disagreement_s=float(gap.std()))  # fmt: skip
             print(json.dumps(base), flush=True)
             weak = np.minimum(snr[i], snr[j])
             ratio = np.log10(np.maximum(snr[j], 1e-3) / np.maximum(snr[i], 1e-3))
@@ -256,23 +254,19 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
                 rows.append(row)
                 print(json.dumps({q: row[q] for q in ("test", "network", "phase", "picker", "mae", "median", "spread",
                       "within20ms", "over500ms", "late_per_decade", "advantage")}), flush=True)  # fmt: skip
-            record, reference, hub = family_reference(i, j, delay.numpy(), human[k].numpy())
-            if len(np.unique(hub)) >= 20:
-                cells = table["cell"].to_numpy()[record]
-                off = {n: (v.numpy()[record] - reference) / 100 for n, v in picks[k].items()}
-                for n, e in off.items():
-                    row = dict(
-                        test="family", network=net, phase=k, picker=n, families=len(np.unique(hub)), **summary(e)
-                    )
-                    row["advantage"] = advantage(off["analyst"], e, cells) if n != "analyst" else None
-                    cuts = np.quantile(snr[record], [0, 1 / 3, 2 / 3, 1])
-                    row["by_snr"] = [
-                        dict(low=float(a), high=float(b), **summary(e[(snr[record] >= a) & (snr[record] <= b)]))
-                        for a, b in zip(cuts, cuts[1:])
-                    ]
-                    rows.append(row)
-                    print(json.dumps({q: v for q, v in row.items() if q != "by_snr"}), flush=True)
-            np.savez(folder / f"errors_{k}.npz", pair=pairs[use], delay=delay.numpy(), snr=weak, cell=cell.astype(str),
+            off = {n: borrowed(i, j, delay.numpy(), human[k].numpy(), v.numpy()) / 100 for n, v in picks[k].items()}
+            record, cells = np.r_[j, i], np.r_[cell, cell]
+            cuts = np.quantile(snr[record], [0, 1 / 3, 2 / 3, 1])
+            for n, e in off.items():
+                row = dict(base, test="borrowed", picker=n, **summary(e))
+                row["advantage"] = advantage(off["analyst"], e, cells) if n != "analyst" else None
+                row["by_snr"] = [
+                    dict(low=float(a), high=float(b), **summary(e[(snr[record] >= a) & (snr[record] <= b)]))
+                    for a, b in zip(cuts, cuts[1:])
+                ]
+                rows.append(row)
+                print(json.dumps({q: v for q, v in row.items() if q != "by_snr"}), flush=True)
+            np.savez(folder / f"errors_{k}.npz", pair=used_pairs, delay=delay.numpy(), snr=weak, cell=cell.astype(str),
                      **{n.replace("/", "_"): e for n, e in errors.items()})  # fmt: skip
     out = Path("/data/results") / f"pairs_{tag}.json"
     out.write_text(json.dumps(rows, indent=1))
