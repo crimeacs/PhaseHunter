@@ -49,6 +49,17 @@ modal run benchmark/modal_app.py::compare --datasets ETHZ --runs my-run --split 
 Scores use the windows published with the [pick-benchmark](https://github.com/seisbench/pick-benchmark) of Münchmeyer et al.
 (2022). `benchmark/verdict.py` holds the pass-or-fail rules, which were written before any test score was computed.
 
+Those scores compare a pick with an analyst's pick, so they cannot show a model that is better than the analyst. Intervals have
+the same limit: they say where an analyst would pick. A second test needs no analyst as judge. Two nearby earthquakes leave
+nearly the same waveform at a station, and matching the waveforms gives the delay between them to a few milliseconds:
+
+```bash
+modal run benchmark/pairs_modal.py::prepare --tag main     # California, 2019 to 2025
+modal run benchmark/pairs_modal.py::score --runs my-run --tag main
+```
+
+The rules, and what this test cannot see, are at the top of `benchmark/timing.py`.
+
 ## Tests
 
 ```bash
