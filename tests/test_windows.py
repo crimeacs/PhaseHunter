@@ -96,3 +96,15 @@ def test_datasets_without_noise_learn_silence_from_before_the_first_arrival(tmp_
     for i in range(200):
         x, onsets, known = data[i]
         assert x.abs().max() == 0 and torch.isnan(onsets).all() and known.all()
+
+
+def test_excluded_traces_leave_training_but_keep_the_benchmark_numbering(tmp_path):
+    names, splits = ["a", "b", "c", "d"], ["train", "dev", "train", "test"]
+    rows = [
+        {"shard": 0, "offset": 0, "samples": 10, "split": s, "category": "", "arrivals": "[]", "trace_name": n}
+        for n, s in zip(names, splits, strict=True)
+    ]
+    pd.DataFrame(rows).to_parquet(tmp_path / "index.parquet")
+    assert Prepared(tmp_path, "train", exclude=["a"]).index["trace_name"].tolist() == ["c"]
+    everything = Prepared(tmp_path, None, exclude=["b"]).index
+    assert everything["target_idx"].tolist() == [-1, -1, 1]

@@ -58,9 +58,9 @@ def cut(wave: np.ndarray, start: int, length: int) -> np.ndarray:
 
 
 class Prepared:
-    """One dataset split, memory-mapped."""
+    """One dataset split, memory-mapped. `exclude` names traces to leave out."""
 
-    def __init__(self, folder: str | Path, split: str | None):
+    def __init__(self, folder: str | Path, split: str | None, exclude=()):
         self.folder = Path(folder)
         index = pd.read_parquet(self.folder / "index.parquet")
         # pick-benchmark numbers traces by their place among the dev and test traces, in dataset order
@@ -68,6 +68,8 @@ class Prepared:
         index["target_idx"] = (judged.cumsum() - 1).where(judged, -1)
         if split is not None:
             index = index[index["split"] == split]
+        if len(exclude):
+            index = index[~index["trace_name"].astype(str).isin(set(exclude))]
         index = index.reset_index(drop=True)
         self.shard = index["shard"].to_numpy()
         self.offset = index["offset"].to_numpy()

@@ -503,7 +503,10 @@ def train(
     torch.backends.cudnn.benchmark = True
     device, names = torch.device("cuda"), datasets.split(",")
     local = _localise(names, ["train", "dev"])
-    sets = [Prepared(local / n, "train") for n in names]
+    folders = {"InstanceCountsCombined": "instancecounts"}
+    shared = json.loads((RESULTS / "leakage.json").read_text())  # recordings that sit in another dataset's dev or test
+    sets = [Prepared(local / n, "train", exclude=shared[folders.get(n, n.lower())]) for n in names]
+    print("left out", {n: len(shared[folders.get(n, n.lower())]) for n in names}, flush=True)
     share = [float(w) for w in weights.split(",")] if weights else [math.sqrt(len(s)) for s in sets]
     print("training traces", {n: len(s) for n, s in zip(names, sets)}, "weights", share, flush=True)
     dev = {n: _targets(local, n, "dev", "23", 6000) for n in names if n in TARGET_NAMES}
@@ -1191,3 +1194,86 @@ def fetch_parts(folder: str, root: str = "/data/fast", connections: int = 6, par
         local.unlink()
         volume.commit()
     print(f"PARTS DONE {folder}", flush=True)
+
+
+@app.function(image=image, volumes={"/data": volume}, timeout=3 * 3600, cpu=8, memory=65536)
+def leakage(folders: str = "ethz,stead,geofon,instancecounts,iquique", min_overlap_s: float = 10.0):
+    """Test and dev recordings of one dataset that also sit in another dataset's training split.
+
+    Two records are the same recording when network and station agree and they share `min_overlap_s` seconds.
+    Writes the names of the training traces to leave out. NEIC cannot be checked: it lists neither station nor
+    time, so it has no entry in the result and `train` refuses it.
+    """
+    import json
+    import urllib.request
+
+    import numpy as np
+    import pandas as pd
+
+    mirror = "https://seisbench.gfz-potsdam.de/mirror/datasets"
+    tables = {}
+    for folder in folders.split(","):
+        local = Path("/tmp") / f"{folder}.csv"
+        urllib.request.urlretrieve(f"{mirror}/{folder}/metadata.csv", local)
+        meta = pd.read_csv(local, low_memory=False)
+        # SeisBench block names end in the number of samples at the native rate: "bucket0$3,:3,:2401"
+        samples = pd.to_numeric(meta["trace_name"].astype(str).str.extract(r",:(\d+)$")[0], errors="coerce")
+        hertz = pd.Series(100.0, index=meta.index)
+        if "trace_sampling_rate_hz" in meta:
+            hertz = pd.to_numeric(meta["trace_sampling_rate_hz"], errors="coerce")
+        seconds = samples / hertz
+        if folder == "stead":
+            seconds = seconds.fillna(60.0)  # every STEAD record is 60 s
+        unknown = int(seconds.isna().sum())
+        if unknown > 0.001 * len(meta):
+            raise RuntimeError(f"{folder}: {unknown} traces of unknown length, e.g. {meta['trace_name'].iloc[0]}")
+        began = pd.to_datetime(meta["trace_start_time"], errors="coerce", utc=True, format="mixed")
+        table = pd.DataFrame(
+            {
+                "name": meta["trace_name"],
+                "key": meta["station_network_code"].astype(str).str.strip()
+                + "."
+                + meta["station_code"].astype(str).str.strip(),
+                "start": (began - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds(),
+                "split": meta["split"] if "split" in meta else "none",
+            }
+        )
+        table["stop"] = table["start"] + seconds
+        usable = table["start"].notna() & table["stop"].notna()
+        tables[folder] = table[usable]
+        print(
+            f"TABLE {folder}: {len(table)} traces, {int((~usable).sum())} without times, "
+            f"median {seconds.median():.0f} s, splits {table['split'].value_counts().to_dict()}, e.g. {table['key'].iloc[0]}",
+            flush=True,
+        )
+    drop = {}
+    for a, left in tables.items():
+        train = left[left["split"] == "train"]
+        groups = {k: g.sort_values("start") for k, g in train.groupby("key")}
+        for b, right in tables.items():
+            if a == b:
+                continue
+            for split in ("test", "dev"):
+                judged, hit, names = right[right["split"] == split], 0, set()
+                shared = judged[judged["key"].isin(groups)]
+                for key, rows in shared.groupby("key"):
+                    g = groups[key]
+                    start, stop, label = g["start"].to_numpy(), g["stop"].to_numpy(), g["name"].to_numpy()
+                    longest = (stop - start).max()
+                    for s, e in zip(rows["start"], rows["stop"], strict=True):
+                        i, j = np.searchsorted(start, [s - longest, e])
+                        both = np.minimum(stop[i:j], e) - np.maximum(start[i:j], s) >= min_overlap_s
+                        if both.any():
+                            hit += 1
+                            names.update(label[i:j][both])
+                drop.setdefault(a, set()).update(names)
+                if hit:
+                    print(
+                        f"LEAK train {a} -> {split} {b}: {hit} of {len(judged)} ({hit / len(judged):.2%}), from {len(names)} training traces",
+                        flush=True,
+                    )
+    out = {k: sorted(map(str, v)) for k, v in drop.items()}
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / "leakage.json").write_text(json.dumps(out))
+    volume.commit()
+    print("DROP", {k: len(v) for k, v in out.items()}, flush=True)
