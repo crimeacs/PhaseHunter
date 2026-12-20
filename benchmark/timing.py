@@ -15,6 +15,15 @@ Rules, fixed before any score was computed (2026-12-20):
 - every picker is scored on the same pairs;
 - "better than the analysts" means: the 95% interval of MAE(analyst) - MAE(model) lies above zero, with whole 10 km
   map cells resampled, for every seed, in Northern and Southern California alike. P and S are judged separately.
+
+Added after a plumbing run on 2018 data, before any 2019-2025 score:
+- the pair test rewards consistency. A picker that always marks the loudest peak would pass it, so such a decoy is
+  scored alongside;
+- the family test closes that hole. At one station, a family is a hub earthquake and its matches. Waveform delays
+  carry every other member's analyst pick over to this member, and the median of at least 7 of them is the reference.
+  Analyst and model are both scored against it; the analyst's own pick of this record is never in it. An offset
+  shared by all analysts is still invisible;
+- "better than one analyst pick" needs the same MAE rule as above to hold in the family test too.
 """
 
 from __future__ import annotations
@@ -53,6 +62,55 @@ def choose_pairs(xyz, station, event, rng, radius=1.0, per_station=400, per_even
         if len(out) == limit:
             break
     return np.array(out, int).reshape(-1, 2)
+
+
+def choose_families(xyz, station, event, rng, radius=0.5, hubs=1000, per_station=8, size=40):
+    """Rows (hub, member): hubs with many neighbours at one station, no record used twice."""
+    from scipy.spatial import cKDTree
+
+    station, event, out, taken = np.asarray(station), np.asarray(event), [], set()
+    names = np.unique(station)
+    for name in names[rng.permutation(len(names))]:
+        rows, here = np.flatnonzero(station == name), 0
+        if len(rows) < 12:
+            continue
+        tree = cKDTree(xyz[rows])
+        for h in rng.permutation(len(rows)):
+            if rows[h] in taken:
+                continue
+            near = [k for k in rows[tree.query_ball_point(xyz[rows[h]], radius)] if k not in taken]
+            near = np.array([k for k in near if event[k] != event[rows[h]]], int)
+            if len(near) < 11:
+                continue
+            near = near[rng.permutation(len(near))[:size]]
+            taken.update([int(rows[h]), *near.tolist()])
+            out.extend((rows[h], k) for k in near)
+            here += 1
+            if here == per_station:
+                break
+    out = np.array(out, int).reshape(-1, 2)
+    heads = np.unique(out[:, 0])
+    return out[np.isin(out[:, 0], heads[rng.permutation(len(heads))[:hubs]])]
+
+
+def family_reference(hub, member, delay, analyst, least: int = 7):
+    """Analyst onset of every family record, estimated from the other members only (samples).
+
+    hub, member, delay: matched pairs; delay = onset in member - onset in hub. analyst: one pick per record.
+    Returns records, references and hubs.
+    """
+    records, reference, family = [], [], []
+    for h in np.unique(hub):
+        mine = hub == h
+        who, late = np.r_[h, member[mine]], np.r_[0.0, delay[mine]]
+        if len(who) < least + 1:
+            continue
+        at_hub = analyst[who] - late
+        for k in range(len(who)):
+            records.append(who[k])
+            reference.append(np.median(np.delete(at_hub, k)) + late[k])
+            family.append(h)
+    return np.array(records, int), np.array(reference), np.array(family, int)
 
 
 def bandpass(x: torch.Tensor, low: float, high: float, rate: float = 100.0) -> torch.Tensor:
@@ -123,7 +181,7 @@ def summary(error: np.ndarray) -> dict:
     a = np.abs(error)
     low, high = np.percentile(error, [16, 84])
     return dict(
-        n=len(error), mae=float(a.mean()), median=float(np.median(a)), spread=float((high - low) / 2),
+        n=len(error), bias=float(np.median(error)), mae=float(a.mean()), median=float(np.median(a)), spread=float((high - low) / 2),
         within20ms=float((a <= 0.02).mean()), within50ms=float((a <= 0.05).mean()), over500ms=float((a > 0.5).mean()),
         per_pick_spread=float((high - low) / 2 / np.sqrt(2)),
     )  # fmt: skip

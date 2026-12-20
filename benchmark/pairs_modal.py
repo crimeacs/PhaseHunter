@@ -49,7 +49,9 @@ def read_shard(path: str, rows: list[int], out: str):
 
 
 @app.function(image=image, volumes={"/data": volume}, timeout=7200, cpu=4, memory=65536)
-def prepare(years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main", limit: int = 40000):
+def prepare(
+    years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main", limit: int = 40000, families: bool = False
+):
     import sys
 
     import numpy as np
@@ -57,7 +59,7 @@ def prepare(years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main"
     from huggingface_hub import hf_hub_download
 
     sys.path.insert(0, "/repo/benchmark")
-    from timing import choose_pairs
+    from timing import choose_families, choose_pairs
 
     for net in ("ncedc", "scedc"):
         parts = [
@@ -77,7 +79,11 @@ def prepare(years: str = "2019,2020,2021,2022,2023,2024,2025", tag: str = "main"
         east = d.event_longitude * 111.19 * np.cos(np.radians(d.event_latitude))
         xyz = np.c_[d.event_latitude * 111.19, east, d.event_depth_km].astype(float)
         sensor = d.network + "." + d.station + "." + d.location.fillna("") + "." + d.instrument
-        pairs = choose_pairs(xyz, sensor, d.event_id, np.random.default_rng(0), limit=limit)
+        rng = np.random.default_rng(0)
+        if families:
+            pairs = choose_families(xyz, sensor, d.event_id, rng, hubs=limit // 40)
+        else:
+            pairs = choose_pairs(xyz, sensor, d.event_id, rng, limit=limit)
         keep = np.unique(pairs)
         table = d.loc[keep].assign(sensor=sensor[keep], cell=(xyz[keep, 0] // 10).astype(int).astype(str))
         table["cell"] = net + table["cell"] + "_" + (xyz[keep, 1] // 10).astype(int).astype(str)
@@ -117,9 +123,22 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
     import torch
 
     sys.path[:0] = ["/repo", "/repo/benchmark"]
-    from phasehunter.calibration import Calibrator, quantile
+    from timing import (
+        AGREE,
+        BANDS,
+        MIN_CC,
+        RIVAL,
+        advantage,
+        aic_pick,
+        bandpass,
+        family_reference,
+        match,
+        summary,
+        take,
+    )  # fmt: skip
+
+    from phasehunter.calibration import quantile
     from phasehunter.stream import load
-    from timing import AGREE, BANDS, MIN_CC, RIVAL, advantage, aic_pick, bandpass, match, summary, take
 
     gpu = torch.device("cuda")
     models = []
@@ -168,19 +187,23 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
                     y = y[:, (length - 1000) // 2 : (length - 1000) // 2 + 1000]
                     found.setdefault(name, []).append((low + y.argmax(-1)).cpu())
                     if kind == "ours":
-                        calibrator = Calibrator(**model.calibration[k]) if getattr(model, "calibration", None) else None
+                        calibrator = (model.calibration or {}).get(k)
                         p = calibrator(y) if calibrator else torch.softmax(y, -1)
                         found.setdefault(name + " median", []).append((low + quantile(p, 0.5)).cpu())
                 for n, v in found.items():
                     picks[k][n] = torch.cat(v).double()
             # the classic label-free picker, helped by a 3 s window placed at random around the analyst pick
             start = (human[k] - 60 - torch.rand(len(wave), generator=rng).double() * 180).round().long()
-            found = []
+            found, loud = [], []
             for part, x in batches():
                 f = bandpass(x, 1, 20)
                 one = f[:, 0] if k == "P" else f[:, 1] + f[:, 2]
                 found.append(aic_pick(one, start[part].to(gpu)).cpu())
+                loud.append(
+                    (start[part].to(gpu) + take(one[:, None], start[part].to(gpu), 300)[:, 0].abs().argmax(-1)).cpu()
+                )
             picks[k]["AIC"] = torch.cat(found).double()
+            picks[k]["loudest peak (decoy)"] = torch.cat(loud).double()
 
         table = table.copy()
         snr = []
@@ -220,7 +243,7 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
             weak = np.minimum(snr[i], snr[j])
             ratio = np.log10(np.maximum(snr[j], 1e-3) / np.maximum(snr[i], 1e-3))
             for n, e in errors.items():
-                row = dict(base, picker=n, **summary(e))
+                row = dict(base, test="pair", picker=n, **summary(e))
                 fine = np.abs(e) < 0.5
                 # seconds later per tenfold loss of signal to noise: the lateness that a delay can reveal
                 row["late_per_decade"] = float(-np.polyfit(ratio[fine], e[fine], 1)[0])
@@ -231,8 +254,24 @@ def score(runs: str = "mix3-s0", tag: str = "dev"):
                 ]
                 row["advantage"] = advantage(errors["analyst"], e, cell) if n != "analyst" else None
                 rows.append(row)
-                print(json.dumps({q: row[q] for q in ("network", "phase", "picker", "mae", "median", "spread",
+                print(json.dumps({q: row[q] for q in ("test", "network", "phase", "picker", "mae", "median", "spread",
                       "within20ms", "over500ms", "late_per_decade", "advantage")}), flush=True)  # fmt: skip
+            record, reference, hub = family_reference(i, j, delay.numpy(), human[k].numpy())
+            if len(np.unique(hub)) >= 20:
+                cells = table["cell"].to_numpy()[record]
+                off = {n: (v.numpy()[record] - reference) / 100 for n, v in picks[k].items()}
+                for n, e in off.items():
+                    row = dict(
+                        test="family", network=net, phase=k, picker=n, families=len(np.unique(hub)), **summary(e)
+                    )
+                    row["advantage"] = advantage(off["analyst"], e, cells) if n != "analyst" else None
+                    cuts = np.quantile(snr[record], [0, 1 / 3, 2 / 3, 1])
+                    row["by_snr"] = [
+                        dict(low=float(a), high=float(b), **summary(e[(snr[record] >= a) & (snr[record] <= b)]))
+                        for a, b in zip(cuts, cuts[1:])
+                    ]
+                    rows.append(row)
+                    print(json.dumps({q: v for q, v in row.items() if q != "by_snr"}), flush=True)
             np.savez(folder / f"errors_{k}.npz", pair=pairs[use], delay=delay.numpy(), snr=weak, cell=cell.astype(str),
                      **{n.replace("/", "_"): e for n, e in errors.items()})  # fmt: skip
     out = Path("/data/results") / f"pairs_{tag}.json"

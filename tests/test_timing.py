@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmark"))
-from timing import advantage, aic_pick, bandpass, choose_pairs, match
+from timing import advantage, aic_pick, bandpass, choose_families, choose_pairs, family_reference, match
 
 
 def wavelets(delays, n=1200, noise=0.0, seed=0):
@@ -69,3 +69,27 @@ def test_advantage_sign_and_interval():
     assert low > 0 and low < gain < high
     _, low, high = advantage(rng.normal(0, 0.1, 5000), rng.normal(0, 0.1, 5000), cell)
     assert low < 0 < high
+
+
+def test_family_reference_leaves_the_record_out_and_exposes_a_constant_offset():
+    rng = np.random.default_rng(0)
+    truth = rng.uniform(1000, 2000, 60)
+    analyst = truth + rng.normal(0, 3, 60)
+    analyst[5] += 400  # one gross mistake
+    hub, member = np.repeat([0, 30], 29), np.r_[1:30, 31:60]
+    record, reference, _ = family_reference(hub, member, truth[member] - truth[hub], analyst)
+    assert sorted(record) == list(range(60))
+    assert np.abs(reference - truth[record]).max() < 3  # the mistake neither enters its own reference nor moves others
+    late = truth + 20  # perfectly consistent and always 0.2 s late: invisible to pairs, plain here
+    assert np.allclose(late[member] - late[hub], truth[member] - truth[hub])
+    assert 18 < np.median(late[record] - reference) < 22
+
+
+def test_families_are_big_enough_and_share_no_record():
+    rng = np.random.default_rng(0)
+    xyz, station, event = rng.uniform(0, 1, (900, 3)), rng.integers(0, 3, 900), np.arange(900)
+    pairs = choose_families(xyz, station, event, rng, per_station=3)
+    hub, count = np.unique(pairs[:, 0], return_counts=True)
+    assert len(hub) >= 3 and count.min() >= 11
+    assert len(np.unique(np.r_[hub, pairs[:, 1]])) == len(hub) + len(pairs)
+    assert (station[pairs[:, 0]] == station[pairs[:, 1]]).all()
