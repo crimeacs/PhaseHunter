@@ -10,28 +10,35 @@ median of that distribution, and the interval comes from its spread after calibr
 
 ## Results
 
-PhaseHunter 1.0 is closer to the analysts' picks than PhaseNet, EQTransformer and every published score we found on these four
-test sets. Its 68% intervals contain the analyst's time 63 to 70% of the time when calibrated on the same dataset.
+On these four test sets PhaseHunter 1.0 is closer to the analysts' picks than the other models we compared in 14 of 16 scores.
+The other two are ties: the average P error on STEAD and the root mean square S error on ETHZ, both against SeisT. Its 68%
+intervals contain the analyst's time 63 to 70% of the time when calibrated on the same dataset.
 
 | Test set | Phase | PhaseHunter 1.0 | Best other model | Picks | Analyst inside the 68% interval |
 |---|---|---|---|---|---|
-| STEAD | P | **0.049** / **0.153** | 0.056 / 0.189 | 65,440 | 68% |
+| STEAD | P | 0.049 / **0.153** | 0.050 / 0.178 | 65,440 | 68% |
 | STEAD | S | **0.084** / **0.201** | 0.093 / 0.227 | 94,627 | 69% |
-| ETHZ | P | **0.041** / **0.174** | 0.088 / 0.306 | 9,766 | 70% |
-| ETHZ | S | **0.086** / **0.329** | 0.137 / 0.449 | 6,353 | 66% |
+| ETHZ | P | **0.041** / **0.174** | 0.081 / 0.268 | 9,766 | 70% |
+| ETHZ | S | **0.086** / 0.329 | 0.110 / 0.342 | 6,353 | 66% |
 | INSTANCE | P | **0.168** / **0.532** | 0.205 / 0.674 | 342,513 | 67% |
-| INSTANCE | S | **0.184** / **0.462** | 0.221 / 0.574 | 209,935 | 67% |
+| INSTANCE | S | **0.184** / **0.462** | 0.221 / 0.561 | 209,935 | 67% |
 | GEOFON | P | **0.343** / **0.766** | 0.385 / 0.846 | 89,227 | 68% |
-| GEOFON | S | **0.555** / **0.998** | 0.693 / 1.147 | 1,334 | 63% |
+| GEOFON | S | **0.555** / **0.998** | 0.619 / 1.093 | 1,334 | 63% |
 
-Mean absolute error / root mean square error against the analyst's pick, in seconds. "Best other model" is the lowest number
-from any of three sources: the tables of [Münchmeyer et al. (2022)](https://doi.org/10.1029/2021JB023499), and the downloadable
-PhaseNet and EQTransformer weights for that dataset on the same windows, before and after the same calibration as ours.
+Mean absolute error / root mean square error against the analyst's pick, in seconds. Bold marks a win. "Best other model" is the
+lowest number from any of these: the tables of [Münchmeyer et al. (2022)](https://doi.org/10.1029/2021JB023499), the downloadable
+PhaseNet and EQTransformer weights for that dataset, and the three sizes of [SeisT](https://doi.org/10.1109/TGRS.2024.3371503)
+(`combined_s`, `_m` and `_l` in SeisBench 0.13). The downloadable models ran on the same windows as ours, before and after the
+same calibration. The two numbers in a cell can come from different models.
 
-- **How it was tested.** The pass-or-fail rules were fixed before training, and the test sets were scored once. Three models
-  trained from different random seeds all beat every number in the "best other model" column.
-- **What is not equal.** PhaseHunter was trained on five datasets together (these four and Iquique). Each rival was trained on
-  one. Recordings that appear in another dataset's validation or test set were removed from training.
+- **How it was tested.** The pass-or-fail rules were fixed before training, and PhaseHunter was scored on the test sets once. We
+  trained three models from different random seeds. A win means that the worst of the three is better by more than the spread
+  between them. SeisT was missing from the first version of this table and was added under the same rule on 20 December 2026.
+- **What is not equal.** PhaseHunter was trained on five datasets together (these four and Iquique). PhaseNet and EQTransformer
+  were trained on one each. SeisT was trained on STEAD, INSTANCE, CREW and CEED, so ETHZ and GEOFON are new to it.
+  Recordings that appear in another dataset's validation or test set were removed from our training.
+- **Where another model is better.** On GEOFON, SeisT is better at telling P from S (Matthews correlation 0.88 against 0.86).
+- **Not compared.** PhaseNet+, EQCCT and Skynet, which can also be downloaded.
 - **Noise.** Set to keep 95% of earthquakes, it rejects over 99.9% of noise on STEAD, 98.6% on ETHZ, 98.0% on INSTANCE and
   97.1% on GEOFON.
 
@@ -44,7 +51,8 @@ PhaseNet and EQTransformer weights for that dataset on the same windows, before 
   more consistent from one similar earthquake to the next (P 14 to 15 ms against 19 ms, S 40 to 46 ms against 71 ms). In
   Southern California the difference was within the error of the test.
 - **Dense aftershocks.** In the first hour after the 2019 M6.4 Ridgecrest earthquake it found 56 to 57% of 2,803 analyst picks
-  when every model was allowed 2,000 picks. Other models found 53 to 57%, so this is a tie.
+  when every model was allowed 2,000 picks. PhaseNet and EQTransformer weights found 53 to 57%, so this is a tie.
+  SeisT was not run here.
 
 ## Install
 
