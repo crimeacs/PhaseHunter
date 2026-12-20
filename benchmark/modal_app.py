@@ -363,6 +363,7 @@ def prepare(name: str = "ETHZ", per_shard: int = 10000, root: str = "/data/seisb
     index = pd.concat(
         [pd.read_csv(folder / f"{i:04d}.csv", low_memory=False) for i in range(len(jobs))], ignore_index=True
     )
+    index["source_id"] = index["source_id"].astype(str)  # numbers in one half of INSTANCE, text in the other
     index.to_parquet(folder / "index.parquet")
     volume.commit()
     print(f"{name}: {len(index)} of {count} kept; splits {index['split'].value_counts().to_dict()}", flush=True)
