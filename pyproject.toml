@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "phasehunter"
+version = "1.0.0.dev0"
+description = "Seismic P and S arrival times with a probability over onset time"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "pandas", "torch>=2.1"]
+
+[project.optional-dependencies]
+data = ["pyarrow", "obspy"]
+dev = ["pytest", "ruff", "pyarrow"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["phasehunter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["setup.py", "*.md", "phasehunter/model.py", "phasehunter/dataloader.py", "training", "notebooks"]
+
+[tool.ruff.lint]
+ignore = ["C408", "SIM115"]
