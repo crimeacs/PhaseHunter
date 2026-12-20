@@ -52,3 +52,7 @@ def test_checkpoint_round_trip(tmp_path):
     torch.save({"model": net.state_dict(), "config": net.config}, tmp_path / "net.pt")
     x = torch.randn(1, 3, 3000)
     assert torch.equal(load(tmp_path / "net.pt")(x), net(x))
+    values = {"temperature": 0.8, "sigma": 2.0, "miss": 0.01, "reach": {0.68: 0.6}}
+    torch.save({"model": net.state_dict(), "config": net.config, "calibration": {"P": values}}, tmp_path / "c.pt")
+    assert load(tmp_path / "net.pt").calibration == {}
+    assert load(tmp_path / "c.pt").calibration["P"].reach == {0.68: 0.6}

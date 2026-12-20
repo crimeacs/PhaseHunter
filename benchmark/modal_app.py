@@ -694,15 +694,13 @@ def evaluate_baselines(datasets: str = "ETHZ", trained_on: str = "same", split: 
 WINDOW = 1001  # the benchmark's 10 s target window
 
 
-def _load_run(name, device, which="best"):
-    import torch
+def _load_run(name, device):
+    """The run's best checkpoint, with its calibration once `calibrate` has written one."""
+    from phasehunter.stream import load
 
-    from phasehunter.net import PhaseHunterNet
-
-    saved = torch.load(DATA / "runs" / name / f"{which}.pt", map_location="cpu", weights_only=False)
-    net = PhaseHunterNet(**saved["config"])
-    net.load_state_dict(saved["model"])
-    return net.eval().to(device)
+    folder = DATA / "runs" / name
+    released = folder / "release.pt"
+    return load(released if released.exists() else folder / "best.pt", device)
 
 
 def _curves(kind, model, targets, device):
@@ -1015,7 +1013,7 @@ def ridgecrest(runs: str, tolerance_s: float = 0.5, tag: str = "", quiet_start: 
                 limits["detection_threshold"] = floor
             found = model.classify(obspy.Stream(traces), **limits).picks
             return [(k.phase, k.peak_time - main, float(k.peak_value)) for k in found if k.phase in ("P", "S")]
-        return [(k.phase, k.time, k.probability) for k in pick_array(model, data, threshold=floor)]
+        return [(k.phase, k.time, k.probability, k.low, k.high) for k in pick_array(model, data, threshold=floor)]
 
     def merged(picks):
         kept = []
@@ -1024,7 +1022,7 @@ def ridgecrest(runs: str, tolerance_s: float = 0.5, tag: str = "", quiet_start: 
                 kept.append(q)
         return kept
 
-    result = {name: dict(value=[], analyst=[], quiet=[], error=[]) for name in models}
+    result = {name: dict(value=[], analyst=[], quiet=[], error=[], held=[]) for name in models}
     for station in RIDGECREST_STATIONS.split(","):
         busy, calm = load(station, main), load(station, quiet)
         for name, model in models.items():
@@ -1037,6 +1035,8 @@ def ridgecrest(runs: str, tolerance_s: float = 0.5, tag: str = "", quiet_start: 
                 best = max(near, key=lambda q: q[2], default=None)
                 r["analyst"].append(best[2] if best else -1.0)
                 r["error"].append((phase, best[1] - t, best[2]) if best else (phase, None, -1.0))
+                if best and len(best) == 5 and best[2] >= 0.3:
+                    r["held"].append((phase, best[3] <= t <= best[4], best[4] - best[3]))
         print(
             station,
             len(truth.get(station, [])),
@@ -1064,6 +1064,10 @@ def ridgecrest(runs: str, tolerance_s: float = 0.5, tag: str = "", quiet_start: 
         for phase in "PS":
             e = np.array([x[1] for x in r["error"] if x[0] == phase and x[1] is not None and x[2] >= 0.3])
             row[f"mae_{phase}"] = float(np.abs(e).mean()) if len(e) else None
+            held = [(inside, width) for ph, inside, width in r["held"] if ph == phase]
+            if held:  # share of matched analyst picks inside our 68% interval; matching allows 0.5 s at most
+                row[f"cover68_{phase}"] = float(np.mean([h[0] for h in held]))
+                row[f"width68_{phase}"] = float(np.median([h[1] for h in held]))
         out[name] = row
         print("RESULT", name, json.dumps(row), flush=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -1277,3 +1281,55 @@ def leakage(folders: str = "ethz,stead,geofon,instancecounts,iquique", min_overl
     (RESULTS / "leakage.json").write_text(json.dumps(out))
     volume.commit()
     print("DROP", {k: len(v) for k, v in out.items()}, flush=True)
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    timeout=2 * 3600,
+    gpu="L40S",
+    cpu=16,
+    memory=65536,
+    ephemeral_disk=800 * 1024,
+)
+def calibrate(run: str, datasets: str, per_dataset: int = 4000):
+    """Writes runs/<run>/release.pt: the network with one calibration per phase for data of unknown origin.
+
+    Fitted on the same number of validation picks from every dataset, so no dataset dominates.
+    """
+    import dataclasses
+    import json
+    import sys
+
+    import torch
+
+    sys.path.insert(0, "/repo")
+    from phasehunter.calibration import Calibrator, calibration_scores
+    from phasehunter.stream import load
+
+    device, names = torch.device("cuda"), datasets.split(",")
+    local, net = _localise(names, ["dev"]), _load_run(run, device)
+    fit, check = {0: [], 1: []}, []
+    for n in names:
+        curve, onset, phase = _curves("ours", net, _targets(local, n, "dev", "23", 40000), device)
+        for k in (0, 1):
+            rows = torch.nonzero(phase == k)[:, 0]
+            rows = rows[torch.randperm(len(rows), generator=torch.Generator().manual_seed(0))]
+            half = min(per_dataset, len(rows) // 2)
+            fit[k].append((curve[rows[:half]], onset[rows[:half]]))
+            check.append((n, k, curve[rows[half : 2 * half]], onset[rows[half : 2 * half]]))
+    fitted = {}
+    for k, parts in fit.items():
+        curve, onset = (torch.cat([part[i] for part in parts]).to(device) for i in (0, 1))
+        fitted[k] = Calibrator.fit(curve, onset, limit=40000)
+    for n, k, curve, onset in check:
+        scores = calibration_scores(fitted[k](curve.to(device)), onset.to(device), reach=fitted[k].reach)
+        kept = {m: round(scores[m], 4) for m in ("n", "mae", "cover68", "cover95", "width68")}
+        print("SHARED", n, "PS"[k], json.dumps(kept), flush=True)
+    folder = DATA / "runs" / run
+    saved = torch.load(folder / "best.pt", map_location="cpu", weights_only=True)
+    saved["calibration"] = {"PS"[k]: dataclasses.asdict(c) for k, c in fitted.items()}
+    torch.save(saved, folder / "release.pt")
+    assert set(load(folder / "release.pt").calibration) == {"P", "S"}
+    volume.commit()
+    print("RELEASE", run, json.dumps(saved["calibration"]), flush=True)

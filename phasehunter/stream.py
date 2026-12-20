@@ -7,26 +7,43 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .calibration import Calibrator, quantile
 from .net import PHASES, PhaseHunterNet
+
+CALIBRATED_S = 10.0  # calibration is fitted on windows of this length, so it is applied to the same
 
 
 @dataclass(frozen=True)
 class Pick:
     phase: str
     time: float  # seconds from the first sample
-    std: float  # seconds
+    std: float  # seconds; half the 68% interval when the network carries a calibration
     low: float  # 68% interval, seconds from the first sample
     high: float
     probability: float  # that there is an onset of this phase here
 
 
-def _window_picks(p: np.ndarray, threshold: float, half: int, rate: float, most: int = 8):
+def _calibrated(p: np.ndarray, centre: int, others: list[int], half: int, rate: float, calibrator: Calibrator):
+    """Median and 68% interval of one pick (samples) from the calibrated distribution around it."""
+    reach = round(CALIBRATED_S * rate / 2)
+    log_p = np.log(np.maximum(p, 1e-30))
+    for other in others:  # another onset of the phase is not uncertainty about this one
+        log_p[max(other - half, 0) : other + half + 1] = -1e4
+    a = int(np.clip(centre - reach, 0, max(len(p) - 2 * reach, 0)))
+    part = log_p[a : a + 2 * reach]
+    q = calibrator(torch.from_numpy(part - part.max())[None].float())
+    central = calibrator.reach.get(0.68, 0.68)
+    return [a + float(quantile(q, level)) for level in (0.5, (1 - central) / 2, (1 + central) / 2)]
+
+
+def _window_picks(p: np.ndarray, threshold: float, half: int, rate: float, most: int = 8, calibrator=None):
     """Split one window's onset probabilities (samples,) into separate picks.
 
     The network is trained to share its probability equally when a window holds several onsets of a phase,
     so the mass at one of them is compared with the strongest one plus the chance of no onset at all.
     """
-    p, strongest, out = p.astype(np.float64).copy(), None, []
+    whole, centres = p.astype(np.float64), []
+    p, strongest, out = whole.copy(), None, []
     none = max(1.0 - p.sum(), 0.0)
     for _ in range(most):
         centre = int(p.argmax())
@@ -48,8 +65,15 @@ def _window_picks(p: np.ndarray, threshold: float, half: int, rate: float, most:
             edges.append(a + i + 0.5 - (cdf[i] - level) / q[i])  # each sample's mass is spread over the sample
         low, middle, high = edges
         out.append((middle / rate, std / rate, low / rate, high / rate, min(probability, 1.0)))
+        centres.append(centre)
         p[a:b] = 0
-    return out
+    if calibrator is None:
+        return out
+    again = []
+    for i, centre in enumerate(centres):
+        middle, low, high = _calibrated(whole, centre, centres[:i] + centres[i + 1 :], half, rate, calibrator)
+        again.append((middle / rate, (high - low) / 2 / rate, low / rate, high / rate, out[i][-1]))
+    return again
 
 
 def pick_array(
@@ -64,7 +88,8 @@ def pick_array(
     """Pick a (3, samples) ZNE array sampled at the network's rate (100 Hz).
 
     Windows overlap, so every instant is read in several of them. Detections of one phase closer together
-    than `separation_s` are one pick, and the most probable reading is kept.
+    than `separation_s` are one pick, and the most probable reading is kept. Intervals are calibrated if the
+    network carries a calibration (`net.calibration`, set by `load`); otherwise they are the network's own.
     """
     data = np.asarray(data, dtype=np.float32)
     if data.ndim != 2 or data.shape[0] != 3:
@@ -76,6 +101,7 @@ def pick_array(
     last = data.shape[1] - length
     starts = sorted({*range(0, last + 1, round(hop_s * rate)), last})
     device = next(net.parameters()).device
+    calibration = getattr(net, "calibration", None) or {}
     found: list[list[Pick]] = [[], []]
     net.eval()
     for i in range(0, len(starts), batch):
@@ -86,7 +112,10 @@ def pick_array(
             p = net(x)[..., :-1].exp().cpu().numpy()
         for start, window, ok in zip(some, p, alive):
             for k, phase in enumerate(PHASES if ok else ()):
-                for t, std, low, high, prob in _window_picks(window[k], threshold, round(separation_s * rate), rate):
+                near = round(separation_s * rate)
+                for t, std, low, high, prob in _window_picks(
+                    window[k], threshold, near, rate, calibrator=calibration.get(phase)
+                ):
                     at = start / rate
                     if at + t <= total / rate:
                         found[k].append(Pick(phase, at + t, std, at + low, at + high, prob))
@@ -101,10 +130,11 @@ def pick_array(
 
 
 def load(path, device: str = "cpu") -> PhaseHunterNet:
-    """A trained network from a checkpoint file written by this repository."""
+    """A trained network from a checkpoint file written by this repository, with its calibration if it has one."""
     saved = torch.load(path, map_location="cpu", weights_only=True)
     net = PhaseHunterNet(**saved["config"])
     net.load_state_dict(saved["model"])
+    net.calibration = {phase: Calibrator(**values) for phase, values in saved.get("calibration", {}).items()}
     return net.eval().to(device)
 
 

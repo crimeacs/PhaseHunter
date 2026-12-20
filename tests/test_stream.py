@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import torch
 
+from phasehunter.calibration import Calibrator
 from phasehunter.stream import _window_picks, pick_array
 
 
@@ -82,3 +83,35 @@ def test_probability_falls_when_the_network_doubts_there_is_an_onset():
     p[500] = 0.6
     assert _window_picks(p, 0.5, 50, 100.0)[0][-1] == pytest.approx(0.6)
     assert _window_picks(p, 0.7, 50, 100.0) == []
+
+
+def curves(centres, width):
+    """Log-probability curves over a 30 s window."""
+    return -0.5 * ((np.arange(3000) - np.asarray(centres)[:, None]) / width) ** 2
+
+
+def test_the_interval_a_user_gets_holds_the_truth_as_often_as_it_says():
+    rng = np.random.default_rng(0)
+    near = 300 + 400 * rng.random(2000)  # calibration picks, 10 s windows; the picker is 5 times too sure
+    calibrator = Calibrator.fit(
+        torch.from_numpy(curves(near + 15 * rng.normal(size=2000), 3)[:, :1000]).float(), torch.from_numpy(near).float()
+    )
+    truth = rng.uniform(100, 2900, 500)
+    held = {True: 0, False: 0}
+    for true, log_p in zip(truth, curves(truth + 15 * rng.normal(size=500), 3)):
+        p = np.exp(log_p)
+        for fitted in held:
+            found = _window_picks(p / p.sum(), 0.5, 50, 100.0, calibrator=calibrator if fitted else None)
+            held[fitted] += found[0][2] <= true / 100 <= found[0][3]
+    assert held[False] / 500 < 0.3
+    assert held[True] / 500 == pytest.approx(0.68, abs=0.06)
+
+
+def test_a_second_onset_nearby_does_not_widen_the_first():
+    calibrator = Calibrator(1.0, 5.0, 0.001, {0.68: 0.68})
+    one, two = np.zeros(3000), np.zeros(3000)
+    one[1000], two[1000], two[1300] = 1, 0.5, 0.5
+    alone = _window_picks(one, 0.4, 50, 100.0, calibrator=calibrator)
+    pair = _window_picks(two, 0.4, 50, 100.0, calibrator=calibrator)
+    assert len(pair) == 2 and sorted(round(q[0]) for q in pair) == [10, 13]
+    assert all(q[1] == pytest.approx(alone[0][1], rel=0.05) for q in pair)
