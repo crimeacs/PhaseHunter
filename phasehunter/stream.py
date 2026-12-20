@@ -20,7 +20,7 @@ class Pick:
     std: float  # seconds; half the 68% interval when the network carries a calibration
     low: float  # 68% interval, seconds from the first sample
     high: float
-    probability: float  # that there is an onset of this phase here
+    probability: float  # score from 0 to 1 that there is an onset of this phase here; not calibrated
 
 
 def _calibrated(p: np.ndarray, centre: int, others: list[int], half: int, rate: float, calibrator: Calibrator):
@@ -76,6 +76,43 @@ def _window_picks(p: np.ndarray, threshold: float, half: int, rate: float, most:
     return again
 
 
+def _windows(net: PhaseHunterNet, data: np.ndarray, window_s: float, hop_s: float, batch: int):
+    """(first sample, log-probabilities (2, samples + 1)) of every overlapping window that holds any signal."""
+    data = np.asarray(data, dtype=np.float32)
+    if data.ndim != 2 or data.shape[0] != 3:
+        raise ValueError(f"expected an array of shape (3, samples), got {data.shape}")
+    length = round(window_s * net.rate)
+    if data.shape[1] < length:
+        data = np.pad(data, ((0, 0), (0, length - data.shape[1])))
+    last = data.shape[1] - length
+    starts = sorted({*range(0, last + 1, round(hop_s * net.rate)), last})
+    device = next(net.parameters()).device
+    net.eval()
+    for i in range(0, len(starts), batch):
+        some = starts[i : i + batch]
+        x = torch.from_numpy(np.stack([data[:, s : s + length] for s in some])).to(device)
+        alive = (x.abs().amax((1, 2)) > 0).cpu().numpy()  # a gap holds no picks
+        with torch.no_grad():
+            logp = net(x).cpu().numpy()
+        yield from ((start, window) for start, window, ok in zip(some, logp, alive) if ok)
+
+
+def onset_curves(
+    net: PhaseHunterNet, data: np.ndarray, window_s: float = 30.0, hop_s: float = 10.0, batch: int = 64
+) -> tuple[np.ndarray, np.ndarray]:
+    """The network's whole answer for a (3, samples) ZNE array: no threshold, no merging, no calibration.
+
+    Returns the start of each window in seconds, and log-probabilities of shape (windows, 2, samples + 1) for P and
+    S. The last entry is "no onset". Windows without any signal are left out. Two peaks may be two arrivals or one
+    arrival with two candidate times: training shares the probability between several arrivals, so the curve alone
+    cannot tell which.
+    """
+    found = list(_windows(net, data, window_s, hop_s, batch))
+    starts = np.array([start for start, _ in found], dtype=np.float64) / net.rate
+    samples = round(window_s * net.rate) + 1
+    return starts, np.stack([w for _, w in found]) if found else np.empty((0, len(PHASES), samples), np.float32)
+
+
 def pick_array(
     net: PhaseHunterNet,
     data: np.ndarray,
@@ -91,34 +128,17 @@ def pick_array(
     than `separation_s` are one pick, and the most probable reading is kept. Intervals are calibrated if the
     network carries a calibration (`net.calibration`, set by `load`); otherwise they are the network's own.
     """
-    data = np.asarray(data, dtype=np.float32)
-    if data.ndim != 2 or data.shape[0] != 3:
-        raise ValueError(f"expected an array of shape (3, samples), got {data.shape}")
-    rate, length = net.rate, round(window_s * net.rate)
-    total = data.shape[1]
-    if total < length:
-        data = np.pad(data, ((0, 0), (0, length - total)))
-    last = data.shape[1] - length
-    starts = sorted({*range(0, last + 1, round(hop_s * rate)), last})
-    device = next(net.parameters()).device
+    rate, seconds = net.rate, np.shape(data)[-1] / net.rate
     calibration = getattr(net, "calibration", None) or {}
+    near = round(separation_s * rate)
     found: list[list[Pick]] = [[], []]
-    net.eval()
-    for i in range(0, len(starts), batch):
-        some = starts[i : i + batch]
-        x = torch.from_numpy(np.stack([data[:, s : s + length] for s in some])).to(device)
-        alive = (x.abs().amax((1, 2)) > 0).cpu().numpy()  # a gap holds no picks
-        with torch.no_grad():
-            p = net(x)[..., :-1].exp().cpu().numpy()
-        for start, window, ok in zip(some, p, alive):
-            for k, phase in enumerate(PHASES if ok else ()):
-                near = round(separation_s * rate)
-                for t, std, low, high, prob in _window_picks(
-                    window[k], threshold, near, rate, calibrator=calibration.get(phase)
-                ):
-                    at = start / rate
-                    if at + t <= total / rate:
-                        found[k].append(Pick(phase, at + t, std, at + low, at + high, prob))
+    for start, logp in _windows(net, data, window_s, hop_s, batch):
+        at = start / rate
+        for k, phase in enumerate(PHASES):
+            p = np.exp(logp[k, :-1])
+            for t, std, low, high, prob in _window_picks(p, threshold, near, rate, calibrator=calibration.get(phase)):
+                if at + t <= seconds:
+                    found[k].append(Pick(phase, at + t, std, at + low, at + high, prob))
     kept: list[Pick] = []
     for picks in found:
         mine: list[Pick] = []

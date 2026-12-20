@@ -157,6 +157,7 @@ def onset_loss(logp: Tensor, onset: Tensor, mask: Tensor | None = None, sigma: f
 
     onset: (batch, 2) or (batch, 2, k) in samples. NaN entries are empty; if all are NaN the target is
         "no onset". Several onsets of one phase (Pn and Pg, say) share the target equally.
+        So two peaks can mean two arrivals or one uncertain arrival, and the output cannot say which.
     mask: (batch, 2), False where the label is unknown, e.g. an S wave nobody picked.
     sigma: label width in samples; it stands for the sampling error of the label, not analyst error.
     """

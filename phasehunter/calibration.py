@@ -10,6 +10,9 @@ misses. The three numbers are fitted per phase by likelihood on validation picks
 
 Three numbers cannot make every interval exact, so `reach` then records how much central probability an interval
 needs to hold 50, 68, 80, 90 and 95% of the same validation picks. It sets interval widths and nothing else.
+
+All of this concerns the time of an onset, given that there is one. The chance of "no onset" is not calibrated: it
+depends on how much noise the training windows held.
 """
 
 from __future__ import annotations

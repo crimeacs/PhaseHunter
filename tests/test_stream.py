@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from phasehunter.calibration import Calibrator
-from phasehunter.stream import _window_picks, pick_array
+from phasehunter.stream import _window_picks, onset_curves, pick_array
 
 
 class SpikeNet(torch.nn.Module):
@@ -115,3 +115,19 @@ def test_a_second_onset_nearby_does_not_widen_the_first():
     pair = _window_picks(two, 0.4, 50, 100.0, calibrator=calibrator)
     assert len(pair) == 2 and sorted(round(q[0]) for q in pair) == [10, 13]
     assert all(q[1] == pytest.approx(alone[0][1], rel=0.05) for q in pair)
+
+
+def test_curves_are_whole_and_skip_gaps():
+    x = record(12000, p=[500, 9000], s=[700])
+    x[:, 3000:8000] = 0
+    starts, logp = onset_curves(SpikeNet(), x)
+    assert logp.shape == (len(starts), 2, 3001)
+    assert np.allclose(np.exp(logp).sum(-1), 1, atol=1e-4)
+    assert 40.0 not in starts and starts[0] == 0 and starts[-1] == 90
+    assert logp[0, 0, :-1].argmax() == 500 and logp[0, 1, :-1].argmax() == 700
+    assert logp[-1, 1].argmax() == 3000  # no S in the last window
+
+
+def test_curves_of_an_empty_record():
+    starts, logp = onset_curves(SpikeNet(), np.zeros((3, 4000)))
+    assert len(starts) == 0 and logp.shape == (0, 2, 3001)

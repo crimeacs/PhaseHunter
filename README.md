@@ -28,9 +28,12 @@ for pick in pick_stream(net, read("my_recording.mseed"), threshold=0.5):
 ```
 
 - The stream can hold any number of stations, any sampling rate, and gaps.
-- `low` and `high` bound the 68% interval. `probability` is the chance that there is an arrival.
+- `low` and `high` bound the 68% interval. `probability` is a score from 0 to 1 that there is an arrival. It ranks detections well
+  but is not calibrated, so choose the threshold on your own data.
 - A station with only a vertical component works too.
 - For a plain array of shape `(3, samples)` in Z, N, E order at 100 Hz, use `pick_array`.
+- `onset_curves` returns the whole answer for such an array: the probability of every sample and of no arrival, without a
+  threshold. Two peaks can mean two arrivals or one uncertain arrival, and the curve cannot say which.
 
 <!-- WEIGHTS -->
 
