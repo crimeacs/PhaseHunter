@@ -132,6 +132,12 @@ model = PhaseHunter.load_from_checkpoint("ckpts/30s_STEAD_decay-epoch=196.ckpt")
 predictions = model.process_continuous_waveform(stream)   # exactly three components
 ```
 
+It predicted each arrival time many times with different parts of the network masked, and took the spread as the uncertainty.
+The method is described in Williams, Beroza, Pace and Novoselov (2023), *Deep learning probabilistic regression for onset time
+determination*, [DTIC technical report AD1211554](https://apps.dtic.mil/sti/html/trecms/AD1211554/index.html). The models in that
+report were trained on International Data Center data, so they are not the two published here. PhaseHunter 1.0 keeps the aim, an
+arrival time with an uncertainty, but predicts the whole distribution in one pass.
+
 ### What we found when we checked it
 
 We ran the published checkpoints on test recordings from their own datasets, next to PhaseNet. Errors are mean absolute errors.
@@ -156,4 +162,4 @@ were trained before these repairs and are unchanged, so the limits in the table 
 
 ## Citation and contact
 
-See [CITATION.cff](CITATION.cff). Questions: anovosel@stanford.edu
+See [CITATION.cff](CITATION.cff). For the original method, cite the 2023 report above. Questions: anovosel@stanford.edu

@@ -7,3 +7,20 @@ authors:
 title: PhaseHunter - deep learning tool for onset phase time picking with uncertainties
 version: v1.0.0
 date-released: 2026-12-20
+references:
+- type: report
+  title: Deep learning probabilistic regression for onset time determination
+  authors:
+  - family-names: Williams
+    given-names: Jesse
+  - family-names: Beroza
+    given-names: Gregory C.
+  - family-names: Pace
+    given-names: John
+  - family-names: Novoselov
+    given-names: Artemii
+  year: 2023
+  number: AD1211554
+  institution:
+    name: Defense Technical Information Center
+  url: https://apps.dtic.mil/sti/html/trecms/AD1211554/index.html
