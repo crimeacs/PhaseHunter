@@ -48,3 +48,14 @@ def test_shifted_numbering_falls_back_to_unique_names_only():
     index = pd.DataFrame({"trace_name": ["a", "b", "a", "c"], "target_idx": [1, 2, 3, 4]})
     table = pd.DataFrame({"trace_name": ["a", "b", "c"], "trace_idx": [0, 1, 3]})
     assert match_targets(index, table).tolist() == [-1, 1, 3]
+
+
+def test_a_name_shared_by_an_earthquake_and_a_noise_trace_is_settled_by_type():
+    index = pd.DataFrame(
+        {"trace_name": ["a", "b", "a"], "target_idx": [7, 8, 9], "category": [None, "earthquake", "noise"]}
+    )
+    picks = pd.DataFrame({"trace_name": ["a", "b"], "trace_idx": [0, 1]})
+    assert match_targets(index, picks).tolist() == [0, 1]
+    windows = pd.DataFrame({"trace_name": ["a", "a", "b"], "trace_idx": [0, 1, 2]})
+    windows["trace_type"] = ["noise", "earthquake", "noise"]  # "b": a noise window cut from an earthquake trace
+    assert match_targets(index, windows).tolist() == [2, 0, 1]

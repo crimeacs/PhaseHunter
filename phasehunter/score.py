@@ -21,18 +21,27 @@ def context_start(start: int, stop: int, samples: int, length: int) -> int:
 def match_targets(index: pd.DataFrame, table: pd.DataFrame) -> np.ndarray:
     """Row of `index` for every target, or -1.
 
-    Position and name must agree. A name alone is accepted only when a single trace carries it: INSTANCE
-    uses the same names in its earthquake and noise files.
+    A name that one trace carries settles it. INSTANCE uses the same names in its earthquake and noise files;
+    there the target's type decides, since a window with a labelled phase cannot come from a noise recording.
+    What is still ambiguous needs the benchmark's trace number and the name to agree.
     """
+
+    def only(keys: pd.Series, wanted: pd.Series) -> np.ndarray:
+        unique = keys.drop_duplicates(keep=False)
+        return wanted.map(pd.Series(unique.index, index=unique.to_numpy())).fillna(-1).astype(int).to_numpy()
+
+    index, names = index.reset_index(drop=True), table["trace_name"].astype(str)
+    found = only(index["trace_name"].astype(str), names)
+    if "category" in index:
+        kept = index["category"].fillna("").astype(str).str.lower() == "noise"
+        asked = table["trace_type"] == "noise" if "trace_type" in table else pd.Series(False, index=table.index)
+        mark = {True: "noise ", False: "event "}
+        typed = only(kept.map(mark) + index["trace_name"].astype(str), asked.map(mark) + names)
+        found = np.where(found >= 0, found, typed)
     place = pd.Series(np.arange(len(index)), index=index["target_idx"].to_numpy())
     by_place = table["trace_idx"].map(place[place.index >= 0]).fillna(-1).astype(int).to_numpy()
-    names = index["trace_name"].to_numpy()
-    agree = (by_place >= 0) & (names[by_place] == table["trace_name"].to_numpy())
-    unique = index["trace_name"].drop_duplicates(keep=False)
-    by_name = (
-        table["trace_name"].map(pd.Series(unique.index, index=unique.to_numpy())).fillna(-1).astype(int).to_numpy()
-    )
-    return np.where(agree, by_place, by_name)
+    agree = (by_place >= 0) & (index["trace_name"].astype(str).to_numpy()[by_place] == names.to_numpy())
+    return np.where(found >= 0, found, np.where(agree, by_place, -1))
 
 
 class Targets(torch.utils.data.Dataset):
