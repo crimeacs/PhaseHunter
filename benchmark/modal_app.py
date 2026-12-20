@@ -24,7 +24,7 @@ image = (
         "pandas",
         "obspy",
         "h5py",
-        "pyarrow",
+        "pyarrow==18.1.0",  # newer releases need NumPy 2, the 2023 model code needs NumPy 1
         "seisbench",
         "setuptools<81",
         "huggingface_hub",
@@ -686,3 +686,120 @@ def evaluate_baselines(datasets: str = "ETHZ", trained_on: str = "same", split: 
     (out / f"summary_{'-'.join(names)}_{trained_on}_{split}.json").write_text(json.dumps(result, indent=1))
     volume.commit()
     return result
+
+
+WINDOW = 1001  # the benchmark's 10 s target window
+
+
+def _load_run(name, device, which="best"):
+    import torch
+
+    from phasehunter.net import PhaseHunterNet
+
+    saved = torch.load(DATA / "runs" / name / f"{which}.pt", map_location="cpu", weights_only=False)
+    net = PhaseHunterNet(**saved["config"])
+    net.load_state_dict(saved["model"])
+    return net.eval().to(device)
+
+
+def _curves(kind, model, targets, device):
+    """Log-curve of the labelled phase over each target window, (n, WINDOW), and the onset in samples."""
+    import torch
+
+    targets.length = 3000 if kind == "ours" else model.in_samples
+    loader = torch.utils.data.DataLoader(targets, batch_size=512, num_workers=15)
+    phase = torch.as_tensor((targets.table["phase_label"] == "S").to_numpy().astype(int))
+    onset = torch.as_tensor(
+        (targets.table["phase_onset"] - targets.table["start_sample"]).to_numpy(), dtype=torch.float32
+    )
+    curves, done = [], 0
+    for x, _, low, high in loader:
+        mine = phase[done : done + len(x)].to(device)
+        x, low, high = x.to(device), low.to(device), high.to(device)
+        with torch.no_grad():
+            if kind == "ours":
+                with torch.autocast("cuda", torch.bfloat16):
+                    y = model(x).float()[..., :-1]
+            else:
+                x = x[:, ["ZNE".index(c) for c in model.component_order]]
+                x = x - x.mean(-1, keepdim=True)
+                peak = getattr(model, "norm", "peak") == "peak"
+                amp = x.abs().amax((-1, -2), keepdim=True) if peak else x.std((-1, -2), keepdim=True)
+                y = model(x / amp.clamp_min(1e-10))
+                if kind == "EQTransformer":
+                    y = torch.stack((y[1], y[2]), 1)
+                else:
+                    y = y[:, [model.labels.index("P"), model.labels.index("S")]]
+                y = y.float().clamp_min(1e-12).log()
+        y = y[torch.arange(len(x), device=device), mine]
+        at = low[:, None] + torch.arange(WINDOW, device=device)
+        inside = at < high[:, None]
+        y = y.gather(1, at.clamp_max(y.shape[-1] - 1)).masked_fill(~inside, -1e4)
+        curves.append((y - y.amax(-1, keepdim=True)).half().cpu())
+        done += len(x)
+    return torch.cat(curves), onset, phase
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    timeout=4 * 3600,
+    gpu="L40S",
+    cpu=16,
+    memory=131072,
+    ephemeral_disk=800 * 1024,
+)
+def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev", tag: str = ""):
+    """Our runs and the benchmark's models on the same windows, raw and after the same calibration.
+
+    The calibration is fitted on half of the dev picks. With split=dev the scores come from the other
+    half, so nothing here looks at the test picks until split=test is asked for.
+    """
+    import json
+    import sys
+
+    import pandas as pd
+    import seisbench.models as sbm
+    import torch
+
+    sys.path.insert(0, "/repo")
+    from phasehunter.calibration import Calibrator, calibration_scores
+    from phasehunter.score import onset_scores
+
+    device, names, rows = torch.device("cuda"), datasets.split(","), []
+    local = _localise(names, ["dev", "test"] if split == "test" else ["dev"])
+    for n in names:
+        models = [(r, "ours", _load_run(r, device)) for r in runs.split(",") if r]
+        for cls in ("PhaseNet", "EQTransformer"):
+            models.append((cls, cls, getattr(sbm, cls).from_pretrained(TARGET_NAMES[n]).eval().to(device)))
+        for label, kind, model in models:
+            dev = _targets(local, n, "dev", "23", 40000)
+            log_p, onset, phase = _curves(kind, model, dev, device)
+            events = pd.factorize(dev.table["trace_name"])[0]
+            fit_half = torch.as_tensor(events % 2 == 0)  # P and S of one trace stay on the same side
+            if split == "test":
+                test = _targets(local, n, "test", "23")
+                test_p, test_onset, test_phase = _curves(kind, model, test, device)
+            else:
+                test_p, test_onset, test_phase = log_p[~fit_half], onset[~fit_half], phase[~fit_half]
+            for k, name in enumerate("PS"):
+                a, b = fit_half & (phase == k), test_phase == k
+                calibrator = Calibrator.fit(log_p[a].to(device), onset[a].to(device))
+                curve, truth = test_p[b].to(device).float(), test_onset[b].to(device)
+                mode = ((curve.argmax(-1) - truth) / 100).cpu().numpy()
+                row = dict(dataset=n, model=label, phase=name, split=split, calibration=vars(calibrator))
+                row["peak"] = onset_scores(mode)
+                row["raw"], row["calibrated"] = [], []
+                for part in torch.arange(len(curve), device=device).split(20000):
+                    c, t = curve[part], truth[part]
+                    row["raw"].append(calibration_scores(torch.softmax(c.clamp_min(-60), -1), t))
+                    row["calibrated"].append(calibration_scores(calibrator(c), t))
+                for key in ("raw", "calibrated"):
+                    parts = row[key]
+                    count = sum(p["n"] for p in parts)
+                    row[key] = {m: sum(p[m] * p["n"] for p in parts) / count for m in parts[0] if m != "n"}
+                rows.append(row)
+                print(json.dumps(row), flush=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / f"compare_{split}_{tag or '-'.join(names)}.json").write_text(json.dumps(rows, indent=1))
+    volume.commit()
