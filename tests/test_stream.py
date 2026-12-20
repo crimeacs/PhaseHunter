@@ -1,4 +1,5 @@
 import hashlib
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -141,8 +142,10 @@ def test_load_without_a_path_downloads_once_and_checks_the_hash(tmp_path, monkey
     net = PhaseHunterNet()
     raw = tmp_path / "raw.pt"
     torch.save(dict(model=net.state_dict(), config=net.config, calibration={"P": {"sigma": 2.0}}), raw)
-    good = tmp_path / f"net-{hashlib.sha256(raw.read_bytes()).hexdigest()[:8]}.pt"
-    bad = tmp_path / "net-00000000.pt"
+    published = Path(stream.WEIGHTS).name  # PyTorch reads the hash from the name, so test the real pattern
+    digest = published.rsplit("-", 1)[1].removesuffix(".pt")
+    good = tmp_path / published.replace(digest, hashlib.sha256(raw.read_bytes()).hexdigest()[: len(digest)])
+    bad = tmp_path / published
     for copy in (good, bad):
         copy.write_bytes(raw.read_bytes())
     monkeypatch.setenv("TORCH_HOME", str(tmp_path / "home"))

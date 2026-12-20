@@ -10,7 +10,7 @@ import torch
 from .calibration import Calibrator, quantile
 from .net import PHASES, PhaseHunterNet
 
-WEIGHTS = "https://huggingface.co/crimeacs/PhaseHunter/resolve/main/phasehunter-1.0-a73e0383.pt"
+WEIGHTS = "https://huggingface.co/crimeacs/PhaseHunter/resolve/main/phasehunter-v1-a73e0383.pt"
 CALIBRATED_S = 10.0  # calibration is fitted on windows of this length, so it is applied to the same
 
 
