@@ -1,122 +1,75 @@
-# PhaseHunter: Quickstart Guide
+# PhaseHunter
+
 ![PhaseHunter](cover.png)
 
-<a target="_blank" href="https://colab.research.google.com/github/crimeacs/PhaseHunter/blob/main/notebooks/PhaseHunter_intro.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
+PhaseHunter finds the arrival times of P and S waves in three-component seismograms and says how sure it is of each one.
+For every window it returns a probability for each sample, plus the probability that there is no arrival at all. The pick is the
+median of that distribution, and the interval comes from its spread after calibration on labelled picks.
 
-# Talk to PhaseHunter
-Before you begin, we suggest you to talk to PhaseHunter - a friendly assistant that can answer any of your questions about this code as well as write code snippets. E.g. try asking it:
-```text
-How to detect earthquakes in the radius of 1 mile from 35N -117S on 2019-05-01 from 2 am to 4 am.
-``` 
+<!-- RESULTS -->
 
-[Talk to PhaseHunter](https://poe.com/PhaseHunter_bot)
+## Install
 
-<details>
-  <summary><h2>How to install?</h2></summary>
-1. Install Anaconda or Miniconda: If you haven't installed Anaconda or Miniconda, download and install it from [Anaconda's official website](https://www.anaconda.com/download) or [Miniconda's official website](https://docs.conda.io/projects/miniconda/en/latest/) respectively.
-
-2. Create a New Environment: Open a terminal or Anaconda prompt and run the following command to create a new environment named phasehunter (you can choose a different name if you want):
 ```bash
-conda create --name phasehunter python=3.10
+pip install "phasehunter[data] @ git+https://github.com/crimeacs/PhaseHunter"
 ```
 
-3. Activate the New Environment:
-```bash
-conda activate phasehunter
-```
+Python 3.10 or newer. This installs PyTorch, NumPy, SciPy, pandas and ObsPy.
 
-4. Install PyTorch and torchvision: Based on your system and CUDA version, install PyTorch and torchvision. Instructions can be found on the [PyTorch official site](https://pytorch.org/get-started/locally/). For example, for Linux use:
-```bash
-conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
-```
-
-5. Install Required Libraries:
-```bash
-conda install numpy pandas scikit-learn scipy tqdm
-pip install obspy pytorch-lightning lightning wandb
-pip install git+https://github.com/nikitadurasov/masksembles
-```
-
-6. Install PhaseHunter
-```bash
-pip install git+https://github.com/crimeacs/PhaseHunter
-```
-
-7. Final Notes:
-
-* Remember to activate your environment (`conda activate phasehunter`) every time you work on this project.
-* It's a good idea to periodically update the packages to get the latest bug fixes and improvements.
-* If you encounter any compatibility issues or errors during installation, they might be due to version conflicts. In that case, you'll need to identify the versions that are compatible and specify them during installation.
-
-You should now have a working conda environment with the necessary packages for your project!
-</details>
-
-## How to use PhaseHunter
-PhaseHunter is designed to be straightforward to use, even for those new to seismic data processing. Here's a step-by-step guide:
-
-1. Load the Pre-trained Model:
-First, import PhaseHunter
-```python
-import torch
-from phasehunter.model import PhaseHunter
-```
-
-Then load the pre-trained PhaseHunter model from a checkpoint (if on Linux):
-
-```python
-# Auto select device, note that PhaseHunter works best on GPU
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-model = PhaseHunter.load_from_checkpoint('ckpts/30s_STEAD_decay-epoch=196.ckpt')
-model = model.eval().to(device)
-```
-
-<details>
-  <summary>If on Mac, please use:</summary>
-
-  ```python
-  device = torch.device("mps")
-  
-  model = PhaseHunter.load_from_checkpoint('ckpts/30s_STEAD_decay-epoch=196.ckpt')
-  model = model.eval().float().to(device)
-  ```
-</details>
-
-
-At this time, 2 pre-trained models are available:
-
-* `ckpts/30s_STEAD_decay-epoch=196.ckpt` - 30s version of PhaseHunter trained on STEAD dataset for 200 epochs
-* `ckpts/30s_ETHZ_decay-epoch=187.ckpt` - 30s version of PhaseHunter trained on ETHZ dataset for 200 epochs
-
-Please download them from [HuggingFace Hub](https://huggingface.co/crimeacs/PhaseHunter/tree/main/ckpts)
-
-2. Download or use your own waveform data, e.g.:
+## Pick a recording
 
 ```python
 from obspy import read
-st = read('path_to_your_waveform_data')
-predictions = model.process_continuous_waveform(st)
-print(predictions)
+from phasehunter import load, pick_stream
+
+net = load("phasehunter.pt")          # add device="cuda" for a GPU
+for pick in pick_stream(net, read("my_recording.mseed"), threshold=0.5):
+    print(pick["station"], pick["phase"], pick["time"], pick["low"], pick["high"], pick["probability"])
 ```
 
-`process_continuous_waveform` works with 3 channel Obspy streams of any length
+- The stream can hold any number of stations, any sampling rate, and gaps.
+- `low` and `high` bound the 68% interval. `probability` is the chance that there is an arrival.
+- A station with only a vertical component works too.
+- For a plain array of shape `(3, samples)` in Z, N, E order at 100 Hz, use `pick_array`.
 
-## For a more comprehansive tutorial try PhaseHunter in Google Colab
-<a target="_blank" href="https://colab.research.google.com/github/crimeacs/PhaseHunter/blob/main/notebooks/PhaseHunter_intro.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
+<!-- WEIGHTS -->
 
-# How to train PhaseHunter
-For training your own version of PhaseHunter on e.g. STEAD dataset, please follow following steps:
+## Train and evaluate
 
-1. Download data of your interest (e.g. from SeisBench)
-2. Convert it to the format required by PhaseHunter using `training/convert_STEAD.py` script
-3. Train on converted data using `training/train_STEAD.py` script
+Training and evaluation run on [Modal](https://modal.com) GPUs, with data from [SeisBench](https://github.com/seisbench/seisbench):
 
-# Evaluation
-We provide evaluation pipeline used for the JGR paper in a separate notebook `notebooks/PhaseHunter_EVAL.ipynb`
+```bash
+modal run benchmark/modal_app.py::fetch --name ETHZ        # download
+modal run benchmark/modal_app.py::prepare --name ETHZ      # resample to 100 Hz
+modal run benchmark/modal_app.py::leakage                  # recordings shared between datasets
+modal run --detach benchmark/modal_app.py::train --name my-run --datasets ETHZ --hours 0.5
+modal run benchmark/modal_app.py::compare --datasets ETHZ --runs my-run --split dev
+```
 
-# Contact
-Send me an email if you tryied Google Colab and already talked with a Bot and still need help: anovosel@stanford.edu
+Scores use the windows published with the [pick-benchmark](https://github.com/seisbench/pick-benchmark) of Münchmeyer et al.
+(2022). `benchmark/verdict.py` holds the pass-or-fail rules, which were written before any test score was computed.
+
+## Tests
+
+```bash
+pip install -e ".[dev,legacy]"
+pytest
+```
+
+## The 2023 model
+
+The first PhaseHunter is still here, in `phasehunter/model.py`, and its
+[published weights](https://huggingface.co/crimeacs/PhaseHunter/tree/main/ckpts) still load:
+
+```python
+from phasehunter.model import PhaseHunter   # pip install "phasehunter[legacy] @ git+https://github.com/crimeacs/PhaseHunter"
+
+model = PhaseHunter.load_from_checkpoint("ckpts/30s_STEAD_decay-epoch=196.ckpt").eval()
+predictions = model.process_continuous_waveform(stream)   # exactly three components
+```
+
+<!-- AUDIT -->
+
+## Citation and contact
+
+See [CITATION.cff](CITATION.cff). Questions: anovosel@stanford.edu
