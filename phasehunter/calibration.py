@@ -84,6 +84,7 @@ def calibration_scores(p: torch.Tensor, truth: torch.Tensor, rate: float = 100.0
     out = {
         "n": n,
         "mae": float(error.mean()),
+        "mse": float(error.square().mean()),
         "nll": float(-p.gather(1, index[:, None]).clamp_min(1e-12).log().mean()),
         "crps": float((cdf - step).square().sum(-1).mean() / rate),
     }
