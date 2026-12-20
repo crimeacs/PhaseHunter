@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phasehunter"
-version = "1.0.0.dev0"
+version = "1.0.0"
 description = "Seismic P and S arrival times with a probability over onset time"
 readme = "README.md"
 requires-python = ">=3.10"

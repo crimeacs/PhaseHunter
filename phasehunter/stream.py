@@ -10,6 +10,7 @@ import torch
 from .calibration import Calibrator, quantile
 from .net import PHASES, PhaseHunterNet
 
+WEIGHTS = "https://huggingface.co/crimeacs/PhaseHunter/resolve/main/phasehunter-1.0-a73e0383.pt"
 CALIBRATED_S = 10.0  # calibration is fitted on windows of this length, so it is applied to the same
 
 
@@ -149,9 +150,16 @@ def pick_array(
     return sorted(kept, key=lambda q: q.time)
 
 
-def load(path, device: str = "cpu") -> PhaseHunterNet:
-    """A trained network from a checkpoint file written by this repository, with its calibration if it has one."""
-    saved = torch.load(path, map_location="cpu", weights_only=True)
+def load(path=None, device: str = "cpu") -> PhaseHunterNet:
+    """A trained network with its calibration if it has one.
+
+    path: a checkpoint written by this repository. Without it the published weights are downloaded once, checked
+    against the hash in their name, and kept in PyTorch's hub cache.
+    """
+    if path is None:
+        saved = torch.hub.load_state_dict_from_url(WEIGHTS, map_location="cpu", check_hash=True, weights_only=True)
+    else:
+        saved = torch.load(path, map_location="cpu", weights_only=True)
     net = PhaseHunterNet(**saved["config"])
     net.load_state_dict(saved["model"])
     net.calibration = {phase: Calibrator(**values) for phase, values in saved.get("calibration", {}).items()}

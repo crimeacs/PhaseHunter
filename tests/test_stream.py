@@ -1,9 +1,13 @@
+import hashlib
+
 import numpy as np
 import pytest
 import torch
 
+from phasehunter import stream
 from phasehunter.calibration import Calibrator
-from phasehunter.stream import _window_picks, onset_curves, pick_array
+from phasehunter.net import PhaseHunterNet
+from phasehunter.stream import _window_picks, load, onset_curves, pick_array
 
 
 class SpikeNet(torch.nn.Module):
@@ -131,3 +135,21 @@ def test_curves_are_whole_and_skip_gaps():
 def test_curves_of_an_empty_record():
     starts, logp = onset_curves(SpikeNet(), np.zeros((3, 4000)))
     assert len(starts) == 0 and logp.shape == (0, 2, 3001)
+
+
+def test_load_without_a_path_downloads_once_and_checks_the_hash(tmp_path, monkeypatch):
+    net = PhaseHunterNet()
+    raw = tmp_path / "raw.pt"
+    torch.save(dict(model=net.state_dict(), config=net.config, calibration={"P": {"sigma": 2.0}}), raw)
+    good = tmp_path / f"net-{hashlib.sha256(raw.read_bytes()).hexdigest()[:8]}.pt"
+    bad = tmp_path / "net-00000000.pt"
+    for copy in (good, bad):
+        copy.write_bytes(raw.read_bytes())
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(stream, "WEIGHTS", good.as_uri())
+    assert load().calibration["P"].sigma == 2.0
+    good.unlink()
+    assert load().calibration["P"].sigma == 2.0  # from the cache
+    monkeypatch.setattr(stream, "WEIGHTS", bad.as_uri())
+    with pytest.raises(RuntimeError, match="hash"):
+        load()

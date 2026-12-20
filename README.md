@@ -6,7 +6,43 @@ PhaseHunter finds the arrival times of P and S waves in three-component seismogr
 For every window it returns a probability for each sample, plus the probability that there is no arrival at all. The pick is the
 median of that distribution, and the interval comes from its spread after calibration on labelled picks.
 
-<!-- RESULTS -->
+## Results
+
+PhaseHunter 1.0 is closer to the analysts' picks than PhaseNet, EQTransformer and every published score we found on these four
+test sets. Its 68% intervals contain the analyst's time 63 to 70% of the time when calibrated on the same dataset.
+
+| Test set | Phase | PhaseHunter 1.0 | Best other model | Picks | Analyst inside the 68% interval |
+|---|---|---|---|---|---|
+| STEAD | P | **0.049** / **0.153** | 0.056 / 0.189 | 65,440 | 68% |
+| STEAD | S | **0.084** / **0.201** | 0.093 / 0.227 | 94,627 | 69% |
+| ETHZ | P | **0.041** / **0.174** | 0.088 / 0.306 | 9,766 | 70% |
+| ETHZ | S | **0.086** / **0.329** | 0.137 / 0.449 | 6,353 | 66% |
+| INSTANCE | P | **0.168** / **0.532** | 0.205 / 0.674 | 342,513 | 67% |
+| INSTANCE | S | **0.184** / **0.462** | 0.221 / 0.574 | 209,935 | 67% |
+| GEOFON | P | **0.343** / **0.766** | 0.385 / 0.846 | 89,227 | 68% |
+| GEOFON | S | **0.555** / **0.998** | 0.693 / 1.147 | 1,334 | 63% |
+
+Mean absolute error / root mean square error against the analyst's pick, in seconds. "Best other model" is the lowest number
+from any of three sources: the tables of [Münchmeyer et al. (2022)](https://doi.org/10.1029/2021JB023499), and the downloadable
+PhaseNet and EQTransformer weights for that dataset on the same windows, before and after the same calibration as ours.
+
+- **How it was tested.** The pass-or-fail rules were fixed before training, and the test sets were scored once. Three models
+  trained from different random seeds all beat every number in the "best other model" column.
+- **What is not equal.** PhaseHunter was trained on five datasets together (these four and Iquique). Each rival was trained on
+  one. Recordings that appear in another dataset's validation or test set were removed from training.
+- **Noise.** Set to keep 95% of earthquakes, it rejects over 99.9% of noise on STEAD, 98.6% on ETHZ, 98.0% on INSTANCE and
+  97.1% on GEOFON.
+
+### Limits
+
+- **Intervals on your data.** The published weights carry one calibration for data of unknown origin. On validation data its 68%
+  intervals held 65 to 71% of analyst picks in most cases, but only 59% for S waves on ETHZ and GEOFON.
+- **Not better than an analyst.** In a test on 2019 to 2025 California earthquakes that does not use the analyst as judge,
+  PhaseHunter placed arrivals as accurately as the network's routine picks, not more accurately. In Northern California it was
+  more consistent from one similar earthquake to the next (P 14 to 15 ms against 19 ms, S 40 to 46 ms against 71 ms). In
+  Southern California the difference was within the error of the test.
+- **Dense aftershocks.** In the first hour after the 2019 M6.4 Ridgecrest earthquake it found 56 to 57% of 2,803 analyst picks
+  when every model was allowed 2,000 picks. Other models found 53 to 57%, so this is a tie.
 
 ## Install
 
@@ -22,7 +58,7 @@ Python 3.10 or newer. This installs PyTorch, NumPy, SciPy, pandas and ObsPy.
 from obspy import read
 from phasehunter import load, pick_stream
 
-net = load("phasehunter.pt")          # add device="cuda" for a GPU
+net = load()          # downloads the weights once; add device="cuda" for a GPU
 for pick in pick_stream(net, read("my_recording.mseed"), threshold=0.5):
     print(pick["station"], pick["phase"], pick["time"], pick["low"], pick["high"], pick["probability"])
 ```
@@ -35,7 +71,11 @@ for pick in pick_stream(net, read("my_recording.mseed"), threshold=0.5):
 - `onset_curves` returns the whole answer for such an array: the probability of every sample and of no arrival, without a
   threshold. Two peaks can mean two arrivals or one uncertain arrival, and the curve cannot say which.
 
-<!-- WEIGHTS -->
+## Weights
+
+`load()` downloads the weights (11 MB, 2.7 million parameters) from [Hugging Face](https://huggingface.co/crimeacs/PhaseHunter)
+the first time and checks them against their hash. They are the seed with the best validation score, under Apache-2.0. The code
+is under GPL-3.0.
 
 ## Train and evaluate
 
