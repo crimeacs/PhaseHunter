@@ -1,122 +1,149 @@
-# PhaseHunter: Quickstart Guide
+# PhaseHunter
+
 ![PhaseHunter](cover.png)
 
-<a target="_blank" href="https://colab.research.google.com/github/crimeacs/PhaseHunter/blob/main/notebooks/PhaseHunter_intro.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
+PhaseHunter finds the arrival times of P and S waves in three-component seismograms and says how sure it is of each one.
+For every window it returns a probability for each sample, plus the probability that there is no arrival at all. The pick is the
+median of that distribution, and the interval comes from its spread after calibration on labelled picks.
 
-# Talk to PhaseHunter
-Before you begin, we suggest you to talk to PhaseHunter - a friendly assistant that can answer any of your questions about this code as well as write code snippets. E.g. try asking it:
-```text
-How to detect earthquakes in the radius of 1 mile from 35N -117S on 2019-05-01 from 2 am to 4 am.
-``` 
+## Results
 
-[Talk to PhaseHunter](https://poe.com/PhaseHunter_bot)
+PhaseHunter 1.0 is closer to the analysts' picks than PhaseNet, EQTransformer and every published score we found on these four
+test sets. Its 68% intervals contain the analyst's time 63 to 70% of the time when calibrated on the same dataset.
 
-<details>
-  <summary><h2>How to install?</h2></summary>
-1. Install Anaconda or Miniconda: If you haven't installed Anaconda or Miniconda, download and install it from [Anaconda's official website](https://www.anaconda.com/download) or [Miniconda's official website](https://docs.conda.io/projects/miniconda/en/latest/) respectively.
+| Test set | Phase | PhaseHunter 1.0 | Best other model | Picks | Analyst inside the 68% interval |
+|---|---|---|---|---|---|
+| STEAD | P | **0.049** / **0.153** | 0.056 / 0.189 | 65,440 | 68% |
+| STEAD | S | **0.084** / **0.201** | 0.093 / 0.227 | 94,627 | 69% |
+| ETHZ | P | **0.041** / **0.174** | 0.088 / 0.306 | 9,766 | 70% |
+| ETHZ | S | **0.086** / **0.329** | 0.137 / 0.449 | 6,353 | 66% |
+| INSTANCE | P | **0.168** / **0.532** | 0.205 / 0.674 | 342,513 | 67% |
+| INSTANCE | S | **0.184** / **0.462** | 0.221 / 0.574 | 209,935 | 67% |
+| GEOFON | P | **0.343** / **0.766** | 0.385 / 0.846 | 89,227 | 68% |
+| GEOFON | S | **0.555** / **0.998** | 0.693 / 1.147 | 1,334 | 63% |
 
-2. Create a New Environment: Open a terminal or Anaconda prompt and run the following command to create a new environment named phasehunter (you can choose a different name if you want):
+Mean absolute error / root mean square error against the analyst's pick, in seconds. "Best other model" is the lowest number
+from any of three sources: the tables of [Münchmeyer et al. (2022)](https://doi.org/10.1029/2021JB023499), and the downloadable
+PhaseNet and EQTransformer weights for that dataset on the same windows, before and after the same calibration as ours.
+
+- **How it was tested.** The pass-or-fail rules were fixed before training, and the test sets were scored once. Three models
+  trained from different random seeds all beat every number in the "best other model" column.
+- **What is not equal.** PhaseHunter was trained on five datasets together (these four and Iquique). Each rival was trained on
+  one. Recordings that appear in another dataset's validation or test set were removed from training.
+- **Noise.** Set to keep 95% of earthquakes, it rejects over 99.9% of noise on STEAD, 98.6% on ETHZ, 98.0% on INSTANCE and
+  97.1% on GEOFON.
+
+### Limits
+
+- **Intervals on your data.** The published weights carry one calibration for data of unknown origin. On validation data its 68%
+  intervals held 65 to 71% of analyst picks in most cases, but only 59% for S waves on ETHZ and GEOFON.
+- **Not better than an analyst.** In a test on 2019 to 2025 California earthquakes that does not use the analyst as judge,
+  PhaseHunter placed arrivals as accurately as the network's routine picks, not more accurately. In Northern California it was
+  more consistent from one similar earthquake to the next (P 14 to 15 ms against 19 ms, S 40 to 46 ms against 71 ms). In
+  Southern California the difference was within the error of the test.
+- **Dense aftershocks.** In the first hour after the 2019 M6.4 Ridgecrest earthquake it found 56 to 57% of 2,803 analyst picks
+  when every model was allowed 2,000 picks. Other models found 53 to 57%, so this is a tie.
+
+## Install
+
 ```bash
-conda create --name phasehunter python=3.10
+pip install "phasehunter[data] @ git+https://github.com/crimeacs/PhaseHunter"
 ```
 
-3. Activate the New Environment:
-```bash
-conda activate phasehunter
-```
+Python 3.10 or newer. This installs PyTorch, NumPy, SciPy, pandas and ObsPy.
 
-4. Install PyTorch and torchvision: Based on your system and CUDA version, install PyTorch and torchvision. Instructions can be found on the [PyTorch official site](https://pytorch.org/get-started/locally/). For example, for Linux use:
-```bash
-conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
-```
-
-5. Install Required Libraries:
-```bash
-conda install numpy pandas scikit-learn scipy tqdm
-pip install obspy pytorch-lightning lightning wandb
-pip install git+https://github.com/nikitadurasov/masksembles
-```
-
-6. Install PhaseHunter
-```bash
-pip install git+https://github.com/crimeacs/PhaseHunter
-```
-
-7. Final Notes:
-
-* Remember to activate your environment (`conda activate phasehunter`) every time you work on this project.
-* It's a good idea to periodically update the packages to get the latest bug fixes and improvements.
-* If you encounter any compatibility issues or errors during installation, they might be due to version conflicts. In that case, you'll need to identify the versions that are compatible and specify them during installation.
-
-You should now have a working conda environment with the necessary packages for your project!
-</details>
-
-## How to use PhaseHunter
-PhaseHunter is designed to be straightforward to use, even for those new to seismic data processing. Here's a step-by-step guide:
-
-1. Load the Pre-trained Model:
-First, import PhaseHunter
-```python
-import torch
-from phasehunter.model import PhaseHunter
-```
-
-Then load the pre-trained PhaseHunter model from a checkpoint (if on Linux):
-
-```python
-# Auto select device, note that PhaseHunter works best on GPU
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-model = PhaseHunter.load_from_checkpoint('ckpts/30s_STEAD_decay-epoch=196.ckpt')
-model = model.eval().to(device)
-```
-
-<details>
-  <summary>If on Mac, please use:</summary>
-
-  ```python
-  device = torch.device("mps")
-  
-  model = PhaseHunter.load_from_checkpoint('ckpts/30s_STEAD_decay-epoch=196.ckpt')
-  model = model.eval().float().to(device)
-  ```
-</details>
-
-
-At this time, 2 pre-trained models are available:
-
-* `ckpts/30s_STEAD_decay-epoch=196.ckpt` - 30s version of PhaseHunter trained on STEAD dataset for 200 epochs
-* `ckpts/30s_ETHZ_decay-epoch=187.ckpt` - 30s version of PhaseHunter trained on ETHZ dataset for 200 epochs
-
-Please download them from [HuggingFace Hub](https://huggingface.co/crimeacs/PhaseHunter/tree/main/ckpts)
-
-2. Download or use your own waveform data, e.g.:
+## Pick a recording
 
 ```python
 from obspy import read
-st = read('path_to_your_waveform_data')
-predictions = model.process_continuous_waveform(st)
-print(predictions)
+from phasehunter import load, pick_stream
+
+net = load()          # downloads the weights once; add device="cuda" for a GPU
+for pick in pick_stream(net, read("my_recording.mseed"), threshold=0.5):
+    print(pick["station"], pick["phase"], pick["time"], pick["low"], pick["high"], pick["probability"])
 ```
 
-`process_continuous_waveform` works with 3 channel Obspy streams of any length
+- The stream can hold any number of stations, any sampling rate, and gaps.
+- `low` and `high` bound the 68% interval. `probability` is a score from 0 to 1 that there is an arrival. It ranks detections well
+  but is not calibrated, so choose the threshold on your own data.
+- A station with only a vertical component works too.
+- For a plain array of shape `(3, samples)` in Z, N, E order at 100 Hz, use `pick_array`.
+- `onset_curves` returns the whole answer for such an array: the probability of every sample and of no arrival, without a
+  threshold. Two peaks can mean two arrivals or one uncertain arrival, and the curve cannot say which.
 
-## For a more comprehansive tutorial try PhaseHunter in Google Colab
-<a target="_blank" href="https://colab.research.google.com/github/crimeacs/PhaseHunter/blob/main/notebooks/PhaseHunter_intro.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
+## Weights
 
-# How to train PhaseHunter
-For training your own version of PhaseHunter on e.g. STEAD dataset, please follow following steps:
+`load()` downloads the weights (11 MB, 2.7 million parameters) from [Hugging Face](https://huggingface.co/crimeacs/PhaseHunter)
+the first time and checks them against their hash. They are the seed with the best validation score, under Apache-2.0. The code
+is under GPL-3.0.
 
-1. Download data of your interest (e.g. from SeisBench)
-2. Convert it to the format required by PhaseHunter using `training/convert_STEAD.py` script
-3. Train on converted data using `training/train_STEAD.py` script
+## Train and evaluate
 
-# Evaluation
-We provide evaluation pipeline used for the JGR paper in a separate notebook `notebooks/PhaseHunter_EVAL.ipynb`
+Training and evaluation run on [Modal](https://modal.com) GPUs, with data from [SeisBench](https://github.com/seisbench/seisbench):
 
-# Contact
-Send me an email if you tryied Google Colab and already talked with a Bot and still need help: anovosel@stanford.edu
+```bash
+modal run benchmark/modal_app.py::fetch --name ETHZ        # download
+modal run benchmark/modal_app.py::prepare --name ETHZ      # resample to 100 Hz
+modal run benchmark/modal_app.py::leakage                  # recordings shared between datasets
+modal run --detach benchmark/modal_app.py::train --name my-run --datasets ETHZ --hours 0.5
+modal run benchmark/modal_app.py::compare --datasets ETHZ --runs my-run --split dev
+```
+
+Scores use the windows published with the [pick-benchmark](https://github.com/seisbench/pick-benchmark) of Münchmeyer et al.
+(2022). `benchmark/verdict.py` holds the pass-or-fail rules, which were written before any test score was computed.
+
+Those scores compare a pick with an analyst's pick, so they cannot show a model that is better than the analyst. Intervals have
+the same limit: they say where an analyst would pick. A second test needs no analyst as judge. Two nearby earthquakes leave
+nearly the same waveform at a station, and matching the waveforms gives the delay between them to a few milliseconds:
+
+```bash
+modal run benchmark/pairs_modal.py::prepare --tag main     # California, 2019 to 2025
+modal run benchmark/pairs_modal.py::score --runs my-run --tag main
+```
+
+The rules, and what this test cannot see, are at the top of `benchmark/timing.py`.
+
+## Tests
+
+```bash
+pip install -e ".[dev,legacy]"
+pytest
+```
+
+## The 2023 model
+
+The first PhaseHunter is still here, in `phasehunter/model.py`, and its
+[published weights](https://huggingface.co/crimeacs/PhaseHunter/tree/main/ckpts) still load:
+
+```python
+from phasehunter.model import PhaseHunter   # pip install "phasehunter[legacy] @ git+https://github.com/crimeacs/PhaseHunter"
+
+model = PhaseHunter.load_from_checkpoint("ckpts/30s_STEAD_decay-epoch=196.ckpt").eval()
+predictions = model.process_continuous_waveform(stream)   # exactly three components
+```
+
+### What we found when we checked it
+
+We ran the published checkpoints on test recordings from their own datasets, next to PhaseNet. Errors are mean absolute errors.
+
+| | STEAD model | ETHZ model | Expected |
+|---|---|---|---|
+| P error, onset 1.2 s into the window | 0.05 s | 0.04 s | |
+| P error, onset 5 s into the window | 0.05 s | 4.02 s | same as above |
+| True P time within one stated standard deviation | 12 to 29% | 16% at best | about 68% |
+| Noise accepted when 95% of earthquakes are kept | 1% | 3% | |
+
+- **Place in the window.** The ETHZ model only works when the P wave comes about a second after the window starts. Training
+  never showed it anything else. STEAD records are too short to test onsets later than 8 s.
+- **Error bars.** They are several times too narrow in both models. They do rank picks: a wider spread means a larger error
+  on STEAD, and the spread separates noise from earthquakes well.
+- **Continuous data.** `process_continuous_waveform` removed the mean across components instead of over time, so the network
+  saw input unlike its training data.
+
+The code is repaired: onsets now fall anywhere in the window, the random band-pass and the rotation do what their names say,
+and continuous picking prepares data as training does. Each repair has a test in `tests/test_legacy.py`. The published weights
+were trained before these repairs and are unchanged, so the limits in the table still apply to them.
+
+## Citation and contact
+
+See [CITATION.cff](CITATION.cff). Questions: anovosel@stanford.edu

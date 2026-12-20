@@ -1,10 +1,8 @@
 from torch.utils.data import Dataset
-from torchvision.transforms import functional as F
 import torch
 import numpy as np
 from scipy import signal
-from functools import reduce
-from scipy.signal import butter, lfilter, detrend
+from scipy.signal import butter, sosfilt
 
 class Augmentations:
     def __init__(self, padding=120, crop_length=6000, fs=100, lowcut=0.2, highcut=40, order=5):
@@ -15,55 +13,45 @@ class Augmentations:
         self.highcut = highcut
         self.order = order
 
-        b, a = self.butter_bandpass(self.lowcut, self.highcut, self.fs, self.order)
-        self.filter_b = b
-        self.filter_a = a
-
     def butter_bandpass(self, lowcut, highcut, fs, order=5):
-        return butter(order, [lowcut, highcut], fs=fs, btype='band')
+        return butter(order, [lowcut, highcut], fs=fs, btype='band', output='sos')
     
     def butter_bandpass_filter(self, data, lowcut, highcut, fs, order=5):
-        b, a = self.butter_bandpass(lowcut, highcut, fs, order=order)
-        y = lfilter(self.filter_b, self.filter_a, data)
-        return y
+        # second-order sections: the b, a form is numerically unstable at the lowest corner frequencies
+        return sosfilt(self.butter_bandpass(lowcut, highcut, fs, order=order), data)
 
     def rotate_waveform(self, waveform, angle):
-        fft_waveform = np.fft.fft(waveform)
-        rotate_factor = np.exp(1j * angle)
-        rotated_fft_waveform = fft_waveform * rotate_factor
-        rotated_waveform = np.fft.ifft(rotated_fft_waveform)
-        return rotated_waveform
+        """Turn the two horizontal components (rows 1 and 2) by `angle` degrees; the vertical is untouched."""
+        c, s = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+        rotated = np.array(waveform, dtype=float)
+        rotated[1] = c * waveform[1] - s * waveform[2]
+        rotated[2] = s * waveform[1] + c * waveform[2]
+        return rotated
 
     def shuffle(self, sample, target_P, target_S, test):
-        if target_P - (self.crop_length-self.padding) > self.padding:
-            start_indx = int(target_P - torch.randint(low=self.padding, 
-                                                           high=(self.crop_length-self.padding), 
-                                                           size=(1,)))
-            if test == True:
-                start_indx = int(first_phase - 2*self.padding)
-
-        elif int(target_P-self.padding) > 0:
-            start_indx = int(target_P - torch.randint(low=0, 
-                                                        high=(int(target_P-self.padding)), 
-                                                        size=(1,)))
-            if test == True:
-                start_indx = int(target_P - self.padding)
+        """Choose the crop. In training the P onset is equally likely anywhere at least `padding` samples from
+        the window edges; in test it sits `padding` samples after the window start. The crop may start before
+        the record or end after it: `cut` fills that part with zeros."""
+        if not target_P > 0:  # no P pick (missing picks arrive as 0 or NaN)
+            last_start = max(sample.shape[-1] - self.crop_length, 0)
+            start_indx = 0 if test else int(torch.randint(0, last_start + 1, size=(1,)))
+        elif test:
+            start_indx = int(target_P - self.padding)
         else:
-            start_indx = self.padding
-            
+            position = torch.randint(low=self.padding, high=self.crop_length - self.padding, size=(1,))
+            start_indx = int(target_P - position)
+
         end_indx = start_indx + self.crop_length
         
-        if (sample.shape[-1] - end_indx) < 0:
-            start_indx += (sample.shape[-1] - end_indx)
-            end_indx = start_indx + self.crop_length
-            
         new_target_P  = target_P - start_indx
         new_target_S  = target_S - start_indx
         
         return start_indx, end_indx, new_target_P, new_target_S
     
     def cut(self, sample, start_indx, end_indx):
-        sample_cropped = sample[:,start_indx:end_indx]
+        sample_cropped = np.zeros((sample.shape[0], end_indx - start_indx), dtype=sample.dtype)
+        first, last = max(start_indx, 0), min(end_indx, sample.shape[-1])
+        sample_cropped[:, first - start_indx:last - start_indx] = sample[:, first:last]
         return sample_cropped
     
     def bandpass_filter(self, sample_cropped, test):
@@ -90,7 +78,7 @@ class Augmentations:
             probability = torch.randint(0,2, size=(1,)).item()
             if probability==1:
                 angle = torch.FloatTensor(size=(1,)).uniform_(0.01, 359.9).item()
-                sample_cropped = self.rotate_waveform(sample_cropped, angle).real
+                sample_cropped = self.rotate_waveform(sample_cropped, angle)
         return sample_cropped
 
     def demean(self, sample_cropped):
@@ -100,7 +88,7 @@ class Augmentations:
 
     def normalize(self, sample_cropped):
         max_val = np.max(np.abs(sample_cropped))
-        sample_cropped_norm = sample_cropped/max_val
+        sample_cropped_norm = sample_cropped/max_val if max_val > 0 else sample_cropped
         return sample_cropped_norm
 
     def channel_dropout(self, sample_cropped_norm, test):
