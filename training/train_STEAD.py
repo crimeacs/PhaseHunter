@@ -4,8 +4,8 @@ from lightning.pytorch.profilers import PyTorchProfiler
 import random
 import lightning as pl
 
-from PhaseHunter.model import PhaseHunter
-from PhaseHunter.dataloader import Augmentations, Waveforms_dataset
+from phasehunter.model import PhaseHunter
+from phasehunter.dataloader import Augmentations, Waveforms_dataset
 from sklearn.model_selection import train_test_split
 
 from torch.utils.data import DataLoader

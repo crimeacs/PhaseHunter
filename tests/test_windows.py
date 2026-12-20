@@ -108,3 +108,21 @@ def test_excluded_traces_leave_training_but_keep_the_benchmark_numbering(tmp_pat
     assert Prepared(tmp_path, "train", exclude=["a"]).index["trace_name"].tolist() == ["c"]
     everything = Prepared(tmp_path, None, exclude=["b"]).index
     assert everything["target_idx"].tolist() == [-1, -1, 1]
+
+
+def test_an_early_onset_is_also_seen_late_in_the_window(tmp_path):
+    wave = np.zeros((6000, 3), dtype=np.float16)
+    wave[700] = 1
+    row = {"shard": 0, "offset": 0, "samples": 6000, "split": "train", "category": "", "trace_name": "a"}
+    pd.DataFrame([row | {"arrivals": json.dumps([(700.0, "P", "P")])}]).to_parquet(tmp_path / "index.parquet")
+    np.save(tmp_path / "0000.npy", wave)
+    data = TrainingWindows([Prepared(tmp_path, "train")], [1], size=600, noise_share=0.0)
+    places = []
+    for i in range(600):
+        x, onsets, _ = data[i]
+        if torch.isnan(onsets[0]).all():  # 5% of windows are cut anywhere in the record
+            continue
+        at = float(onsets[0][0])
+        assert x[0].argmax() == round(at)
+        places.append(at)
+    assert len(places) > 540 and np.mean(np.array(places) > 1500) > 0.08

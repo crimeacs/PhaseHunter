@@ -366,6 +366,7 @@ class PhaseHunter(pl.LightningModule):
                 - the most likely value (val), and 
                 - the uncertainty of the estimation.
         """
+        array = np.asarray(array, dtype=float)  # a tensor here would leak into the result's columns
         # Compute KDE for the input array
         kde = gaussian_kde(array)
         
@@ -374,7 +375,7 @@ class PhaseHunter(pl.LightningModule):
     
         # Compute the most likely value and the uncertainty
         val = torch.tensor(dist_space[np.argmax(kde(dist_space))], dtype=torch.float32)
-        uncertainty = dist_space.ptp()/2
+        uncertainty = np.ptp(dist_space)/2
     
         return dist_space, kde, val, uncertainty
 
@@ -424,8 +425,8 @@ class PhaseHunter(pl.LightningModule):
             A DataFrame containing the following columns:
                 - p_time: Predicted P-wave arrival time.
                 - s_time: Predicted S-wave arrival time.
-                - p_uncert: Uncertainty associated with the P-wave prediction.
-                - s_uncert: Uncertainty associated with the S-wave prediction.
+                - p_uncert: Half the spread of the 128 P predictions, as a fraction of the 30 s window.
+                - s_uncert: The same for S. Multiply by 30 for seconds.
                 - embedding: Embedding representation of the chunk.
                 - p_conf: Confidence level of the P-wave prediction.
                 - s_conf: Confidence level of the S-wave prediction.
@@ -474,8 +475,11 @@ class PhaseHunter(pl.LightningModule):
             if chunk_orig.shape[-1] != chunk_size * 100:
                 continue
             
-            chunk = chunk_orig - chunk_orig.mean(axis=0)
+            # remove each component's own mean over time, as in training
+            chunk = chunk_orig - chunk_orig.mean(axis=-1, keepdims=True)
             max_val = np.max(np.abs(chunk))
+            if max_val == 0:  # a gap: nothing to pick
+                continue
             chunk = chunk/max_val
     
             chunk = torch.tensor(chunk, dtype=torch.float)
@@ -501,6 +505,9 @@ class PhaseHunter(pl.LightningModule):
 
                 predictions = pd.concat([predictions, current_predictions], ignore_index=True)
         
+        if predictions.empty:
+            return predictions
+
         predictions = predictions.drop_duplicates(subset=['p_uncert', 's_uncert']).reset_index()  
 
         predictions['p_conf'] = 1/predictions['p_uncert']

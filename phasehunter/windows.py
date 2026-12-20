@@ -34,13 +34,17 @@ def label_window(arrivals, start: int, stop: int, noise: bool):
     return onsets, known
 
 
-def place_window(samples: int, length: int, anchor: float | None, rng, margin: int = 25) -> int:
-    """Start of a window that holds `anchor` at a uniformly random place, kept inside the trace if it fits."""
+def place_window(samples: int, length: int, anchor: float | None, rng, margin: int = 25, inside: bool = True) -> int:
+    """Start of a window that holds `anchor` at a uniformly random place.
+
+    With `inside` the window stays within the trace if it fits. That ties the place of the onset to the record:
+    if P comes 7 s after the record starts, it is never seen later than 7 s into a window.
+    """
     if anchor is None:
         low, high = 0, max(samples - length, 0)
     else:
         low, high = int(anchor) - length + margin, int(anchor) - margin
-        if samples >= length:
+        if samples >= length and inside:
             low, high = max(low, 0), min(high, samples - length)
             if high < low:
                 low = high = int(np.clip(int(anchor) - length // 2, 0, samples - length))
@@ -92,9 +96,18 @@ class Prepared:
 class TrainingWindows(Dataset):
     """Endless mixture of datasets. `weights` are sampling probabilities per dataset."""
 
-    def __init__(self, datasets, weights, length: int = 3000, size: int = 1_000_000, noise_share: float = 0.12):
+    def __init__(
+        self,
+        datasets,
+        weights,
+        length: int = 3000,
+        size: int = 1_000_000,
+        noise_share: float = 0.12,
+        free_share: float = 0.3,
+    ):
         self.datasets, self.length, self.size, self.noise_share = datasets, length, size, noise_share
         self.weights = np.asarray(weights, dtype=float) / np.sum(weights)
+        self.free_share = free_share  # windows that may start before the record or end after it, zero-filled there
         self.events = [np.flatnonzero([bool(a) for a in d.arrivals]) for d in datasets]
         self.noises = [np.flatnonzero([not a and n for a, n in zip(d.arrivals, d.noise)]) for d in datasets]
         self.epoch = 0
@@ -113,7 +126,7 @@ class TrainingWindows(Dataset):
         anchor = None
         if arrivals and rng.random() < 0.95:  # the other 5% are cut anywhere in the trace
             anchor = arrivals[int(rng.integers(len(arrivals)))][0]
-        start = place_window(samples, self.length, anchor, rng)
+        start = place_window(samples, self.length, anchor, rng, inside=rng.random() >= self.free_share)
         if quiet and arrivals:
             # no noise recordings in this dataset: use the stretch before the first arrival if it is long enough
             room = int(min(a[0] for a in arrivals)) - 50 - self.length
