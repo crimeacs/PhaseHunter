@@ -25,7 +25,7 @@ image = (
         "obspy",
         "h5py",
         "pyarrow==18.1.0",  # newer releases need NumPy 2, the 2023 model code needs NumPy 1
-        "seisbench",
+        "seisbench==0.13.0",  # the first release with SeisT
         "setuptools<81",
         "huggingface_hub",
         "git+https://github.com/nikitadurasov/masksembles",
@@ -699,6 +699,7 @@ def evaluate_baselines(datasets: str = "ETHZ", trained_on: str = "same", split: 
 
 
 WINDOW = 1001  # the benchmark's 10 s target window
+RIVALS = "PhaseNet,EQTransformer"  # also available: SeisT-s, SeisT-m, SeisT-l
 
 
 def _load_run(name, device):
@@ -708,6 +709,27 @@ def _load_run(name, device):
     folder = DATA / "runs" / name
     released = folder / "release.pt"
     return load(released if released.exists() else folder / "best.pt", device)
+
+
+def _rival(label, dataset, device):
+    """A downloadable model from SeisBench. PhaseNet and EQTransformer come with weights per dataset; SeisT-s, -m and
+    -l are single models trained on STEAD, INSTANCE, CREW and CEED together."""
+    import seisbench.models as sbm
+
+    kind, _, size = label.partition("-")
+    weights = f"combined_{size}" if size else TARGET_NAMES[dataset]
+    return label, kind, getattr(sbm, kind).from_pretrained(weights).eval().to(device)
+
+
+def _rival_output(kind, model, x):
+    """What the model returns for raw ZNE windows, after its own normalisation."""
+    x = x[:, ["ZNE".index(c) for c in model.component_order]]
+    if kind == "SeisT":  # normalises every component by itself
+        return model(model.annotate_batch_pre(x, {}))
+    x = x - x.mean(-1, keepdim=True)
+    peak = getattr(model, "norm", "peak") == "peak"
+    amp = x.abs().amax((-1, -2), keepdim=True) if peak else x.std((-1, -2), keepdim=True)
+    return model(x / amp.clamp_min(1e-10))
 
 
 def _curves(kind, model, targets, device):
@@ -729,11 +751,7 @@ def _curves(kind, model, targets, device):
                 with torch.autocast("cuda", torch.bfloat16):
                     y = model(x).float()[..., :-1]
             else:
-                x = x[:, ["ZNE".index(c) for c in model.component_order]]
-                x = x - x.mean(-1, keepdim=True)
-                peak = getattr(model, "norm", "peak") == "peak"
-                amp = x.abs().amax((-1, -2), keepdim=True) if peak else x.std((-1, -2), keepdim=True)
-                y = model(x / amp.clamp_min(1e-10))
+                y = _rival_output(kind, model, x)
                 if kind == "EQTransformer":
                     y = torch.stack((y[1], y[2]), 1)
                 else:
@@ -757,7 +775,7 @@ def _curves(kind, model, targets, device):
     memory=131072,
     ephemeral_disk=800 * 1024,
 )
-def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev", tag: str = ""):
+def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev", tag: str = "", rivals: str = RIVALS):
     """Our runs and the benchmark's models on the same windows, raw and after the same calibration.
 
     The calibration is fitted on half of the dev picks. With split=dev the scores come from the other
@@ -767,7 +785,6 @@ def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev"
     import sys
 
     import pandas as pd
-    import seisbench.models as sbm
     import torch
 
     sys.path.insert(0, "/repo")
@@ -778,8 +795,7 @@ def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev"
     local = _localise(names, ["dev", "test"] if split == "test" else ["dev"])
     for n in names:
         models = [(r, "ours", _load_run(r, device)) for r in runs.split(",") if r]
-        for cls in ("PhaseNet", "EQTransformer"):
-            models.append((cls, cls, getattr(sbm, cls).from_pretrained(TARGET_NAMES[n]).eval().to(device)))
+        models += [_rival(r, n, device) for r in rivals.split(",") if r]
         for label, kind, model in models:
             dev = _targets(local, n, "dev", "23", 40000)
             log_p, onset, phase = _curves(kind, model, dev, device)
@@ -822,13 +838,11 @@ def _phase_curves(kind, model, x):
             logp = model(x)
         # the chance that at least one phase has an onset here, kept in logs so that ties stay rare
         return logp[..., :-1].float().exp(), -logp[..., -1].float().sum(-1)
-    x = x[:, ["ZNE".index(c) for c in model.component_order]]
-    x = x - x.mean(-1, keepdim=True)
-    peak = getattr(model, "norm", "peak") == "peak"
-    amp = x.abs().amax((-1, -2), keepdim=True) if peak else x.std((-1, -2), keepdim=True)
-    y = model(x / amp.clamp_min(1e-10))
+    y = _rival_output(kind, model, x)
     if kind == "EQTransformer":
         return torch.stack((y[1], y[2]), 1), y[0]
+    if kind == "SeisT":
+        return y[:, 1:], y[:, 0]
     return y[:, [model.labels.index("P"), model.labels.index("S")]], 1 - y[:, model.labels.index("N")]
 
 
@@ -841,7 +855,14 @@ def _phase_curves(kind, model, x):
     memory=131072,
     ephemeral_disk=800 * 1024,
 )
-def tasks(datasets: str = "ETHZ", runs: str = "ethz-s0", split: str = "dev", limit: int = 60000, tag: str = ""):
+def tasks(
+    datasets: str = "ETHZ",
+    runs: str = "ethz-s0",
+    split: str = "dev",
+    limit: int = 60000,
+    tag: str = "",
+    rivals: str = RIVALS,
+):
     """Benchmark task 1 (event or noise, AUC) and task 2 (P or S, MCC), plus the moved-onset test.
 
     Moved onset: the same traces cut so that P sits 1.5 to 27 s into a 30 s window. An honest picker does
@@ -851,7 +872,6 @@ def tasks(datasets: str = "ETHZ", runs: str = "ethz-s0", split: str = "dev", lim
     import sys
 
     import numpy as np
-    import seisbench.models as sbm
     import torch
 
     sys.path.insert(0, "/repo")
@@ -884,8 +904,7 @@ def tasks(datasets: str = "ETHZ", runs: str = "ethz-s0", split: str = "dev", lim
 
     for n in names:
         models = [(r, "ours", _load_run(r, device)) for r in runs.split(",") if r]
-        for cls in ("PhaseNet", "EQTransformer"):
-            models.append((cls, cls, getattr(sbm, cls).from_pretrained(TARGET_NAMES[n]).eval().to(device)))
+        models += [_rival(r, n, device) for r in rivals.split(",") if r]
         data = Prepared(local / n, split)
         # one fixed set of traces for which every position fits a 60 s context
         usable = []

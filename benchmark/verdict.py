@@ -5,6 +5,9 @@
 Our pick is the median of the calibrated distribution. The opponent gets the best of three: the number published
 by Muenchmeyer et al. (2022, tables for task 3, best of six models), and PhaseNet's and EQTransformer's
 downloadable weights on the same windows, both as normally used (the peak) and after our calibration.
+
+Added on 2026-12-20, before any score of SeisT was seen: every other model in the table is an opponent under the same
+rule, so SeisT gets the best of its three sizes, as normally used or after our calibration.
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ def verdict(compare: list[dict], tasks: list[dict], runs: list[str], goal_sets=G
                 # the threshold comes from validation data, so the share kept on test can only be near 95%
                 goals["goal3"].append((f"{dataset} {run}", rejected >= 0.95 and kept >= 0.94, text))
     for dataset, phase in sorted({(d, p) for d, p, _ in cell}):
-        others = [cell[dataset, phase, m] for m in ("PhaseNet", "EQTransformer")]
+        others = [r for (d, p, m), r in cell.items() if (d, p) == (dataset, phase) and m not in runs]
         mine = [cell[dataset, phase, r] for r in runs]
         mae, root = PUBLISHED.get((dataset, phase), (math.inf, math.inf))
         rows = {
