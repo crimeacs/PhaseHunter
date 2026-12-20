@@ -6,6 +6,8 @@ PhaseHunter finds the arrival times of P and S waves in three-component seismogr
 For every window it returns a probability for each sample, plus the probability that there is no arrival at all. The pick is the
 median of that distribution, and the interval comes from its spread after calibration on labelled picks.
 
+**[Watch it run live on a seismometer in Hawaii](https://crimeacs.github.io/writing/phasehunter-live/)**, in your browser.
+
 ## Results
 
 PhaseHunter 1.0 is closer to the analysts' picks than PhaseNet, EQTransformer and every published score we found on these four
