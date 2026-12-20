@@ -7,11 +7,14 @@ EQTransformer is calibrated and judged in exactly the same way as this package's
 
 T sharpens or flattens, sigma adds the label scatter that the model cannot see, e is the rate of gross
 misses. The three numbers are fitted per phase by likelihood on validation picks, never on test picks.
+
+Three numbers cannot make every interval exact, so `reach` then records how much central probability an interval
+needs to hold 50, 68, 80, 90 and 95% of the same validation picks. It sets interval widths and nothing else.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -33,6 +36,7 @@ class Calibrator:
     temperature: float = 1.0
     sigma: float = 1.0  # samples
     miss: float = 1e-3
+    reach: dict[float, float] = field(default_factory=dict)  # wanted coverage -> central probability to take
 
     def __call__(self, log_p: torch.Tensor) -> torch.Tensor:
         """Log-curve (n, samples), need not be normalised, to calibrated probabilities (n, samples)."""
@@ -61,7 +65,10 @@ class Calibrator:
             loss.backward()
             optimiser.step()
         raw = raw.detach()
-        return cls(float(raw[0].exp()), float(raw[1].exp() + 0.3), float(torch.sigmoid(raw[2])))
+        out = cls(float(raw[0].exp()), float(raw[1].exp() + 0.3), float(torch.sigmoid(raw[2])))
+        needed = torch.cat([2 * (cdf_at(out(a), b) - 0.5).abs() for a, b in zip(log_p.split(5000), truth.split(5000))])
+        out.reach = {level: float(torch.quantile(needed.float(), level)) for level in LEVELS}
+        return out
 
 
 def quantile(p: torch.Tensor, q: float) -> torch.Tensor:
@@ -73,7 +80,13 @@ def quantile(p: torch.Tensor, q: float) -> torch.Tensor:
     return (i + 0.5 - (above - q) / mass)[..., 0]
 
 
-def calibration_scores(p: torch.Tensor, truth: torch.Tensor, rate: float = 100.0) -> dict[str, float]:
+def cdf_at(p: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Probability below position x (samples); the inverse of `quantile`."""
+    i = (x + 0.5).floor().long().clamp(0, p.shape[-1] - 1)[:, None]
+    return (p.cumsum(-1).gather(-1, i) - p.gather(-1, i) * (i + 0.5 - x[:, None]))[:, 0].clamp(0, 1)
+
+
+def calibration_scores(p: torch.Tensor, truth: torch.Tensor, rate: float = 100.0, reach=None) -> dict[str, float]:
     """p: (n, samples) probabilities. truth: (n,) onsets in samples. Times come back in seconds."""
     n, samples = p.shape
     index = truth.round().long().clamp(0, samples - 1)
@@ -89,7 +102,8 @@ def calibration_scores(p: torch.Tensor, truth: torch.Tensor, rate: float = 100.0
         "crps": float((cdf - step).square().sum(-1).mean() / rate),
     }
     for level in LEVELS:
-        low, high = quantile(p, (1 - level) / 2), quantile(p, (1 + level) / 2)
+        central = (reach or {}).get(level, level)
+        low, high = quantile(p, (1 - central) / 2), quantile(p, (1 + central) / 2)
         out[f"cover{round(100 * level)}"] = float(((truth >= low) & (truth <= high)).float().mean())
         out[f"width{round(100 * level)}"] = float((high - low).median() / rate)
     out["coverage_error"] = float(np.mean([abs(out[f"cover{round(100 * v)}"] - v) for v in LEVELS]))

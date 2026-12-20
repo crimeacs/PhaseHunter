@@ -1,6 +1,6 @@
 import torch
 
-from phasehunter.calibration import Calibrator, _blur, calibration_scores, quantile
+from phasehunter.calibration import LEVELS, Calibrator, _blur, calibration_scores, cdf_at, quantile
 
 
 def gaussian(centre, sigma, samples=1000):
@@ -50,3 +50,26 @@ def test_blur_matches_a_direct_convolution():
     p[0, 150] = 1.0
     expected = torch.softmax(-0.5 * ((torch.arange(400.0) - 150) / 12) ** 2, 0)
     assert torch.allclose(_blur(p, torch.tensor(12.0))[0], expected, atol=1e-5)
+
+
+def test_cdf_is_the_inverse_of_the_quantile():
+    p = torch.softmax(gaussian(torch.tensor([300.3, 611.8]), 4.0), -1)
+    for q in (0.03, 0.4, 0.5, 0.97):
+        assert torch.allclose(cdf_at(p, quantile(p, q)), torch.full((2,), q), atol=1e-3)
+
+
+def test_every_interval_holds_on_unseen_picks_when_the_errors_have_another_shape():
+    def heavy_tailed(seed):  # errors follow a Laplace law, which no blurred Gaussian matches
+        g = torch.Generator().manual_seed(seed)
+        truth = 200 + 600 * torch.rand(4000, generator=g)
+        u = torch.rand(4000, generator=g) - 0.5
+        return gaussian((truth - 12 * u.sign() * torch.log1p(-2 * u.abs())).clamp(0, 999), 3.0), truth
+
+    calibrator = Calibrator.fit(*heavy_tailed(0), steps=80)
+    curve, truth = heavy_tailed(1)
+    plain = calibration_scores(calibrator(curve), truth)
+    exact = calibration_scores(calibrator(curve), truth, reach=calibrator.reach)
+    for level in LEVELS:
+        assert abs(exact[f"cover{round(100 * level)}"] - level) < 0.025
+    assert exact["coverage_error"] < plain["coverage_error"]
+    assert exact["mae"] == plain["mae"] and exact["crps"] == plain["crps"]

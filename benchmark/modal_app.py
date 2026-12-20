@@ -796,7 +796,7 @@ def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev"
                 for part in torch.arange(len(curve), device=device).split(20000):
                     c, t = curve[part], truth[part]
                     row["raw"].append(calibration_scores(torch.softmax(c.clamp_min(-60), -1), t))
-                    row["calibrated"].append(calibration_scores(calibrator(c), t))
+                    row["calibrated"].append(calibration_scores(calibrator(c), t, reach=calibrator.reach))
                 for key in ("raw", "calibrated"):
                     parts = row[key]
                     count = sum(p["n"] for p in parts)
