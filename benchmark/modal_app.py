@@ -576,7 +576,7 @@ def train(
                 summary = _onset_summary(_score_onsets(ema, t, device))
                 row[n] = summary
                 score += [s["mae"] for s in summary.values()]
-            row["score"] = float(np.mean(score))
+            row["score"] = float(np.exp(np.mean(np.log(score))))  # a 10% gain counts the same on every dataset
             log.write(json.dumps(row) + "\n")
             short = {
                 n: {p: [round(s[k], 3) for k in ("mae", "rmse", "outliers", "cover68")] for p, s in row[n].items()}
