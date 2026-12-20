@@ -317,8 +317,11 @@ def prepare_shard(name: str, shard: int, start: int, stop: int, root: str = "/da
         arrivals = [
             (float(info[c]), PHASE_COLUMNS[c], c.split("_")[1])
             for c in columns
-            if info[c] is not None and np.isfinite(float(info[c])) and 0 <= float(info[c]) < wave.shape[-1]
+            if info.get(c) is not None and np.isfinite(float(info[c])) and 0 <= float(info[c]) < wave.shape[-1]
         ]
+        category = info.get("trace_category", "")
+        if name == "InstanceCountsCombined" and "trace_P_arrival_sample" not in info:
+            category = "noise"  # the noise half of INSTANCE has neither arrival nor category columns
         rows.append(
             dict(
                 index=index,
@@ -328,7 +331,7 @@ def prepare_shard(name: str, shard: int, start: int, stop: int, root: str = "/da
                 split=info.get("split", ""),
                 trace_name=info["trace_name"],
                 source_id=info.get("source_id", ""),
-                category=info.get("trace_category", ""),
+                category=category,
                 arrivals=json.dumps(sorted(arrivals)),
             )
         )
@@ -363,6 +366,9 @@ def prepare(name: str = "ETHZ", per_shard: int = 10000, root: str = "/data/seisb
     index.to_parquet(folder / "index.parquet")
     volume.commit()
     print(f"{name}: {len(index)} of {count} kept; splits {index['split'].value_counts().to_dict()}", flush=True)
+    empty = index["arrivals"] == "[]"
+    print(f"{name} categories {index['category'].value_counts(dropna=False).to_dict()}", flush=True)
+    print(f"{name} without arrivals {index.loc[empty, 'category'].value_counts(dropna=False).to_dict()}", flush=True)
 
 
 TARGET_NAMES = {
