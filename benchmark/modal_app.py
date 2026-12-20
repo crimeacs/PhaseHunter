@@ -286,12 +286,12 @@ PHASE_COLUMNS = {
 
 
 @app.function(image=image, volumes={"/data": volume}, timeout=6 * 3600, cpu=4, memory=16384, max_containers=24)
-def prepare_shard(name: str, shard: int, start: int, stop: int):
+def prepare_shard(name: str, shard: int, start: int, stop: int, root: str = "/data/seisbench"):
     """Resample traces start..stop to 100 Hz ZNE and store them peak-normalised as float16."""
     import json
     import os
 
-    os.environ["SEISBENCH_CACHE_ROOT"] = "/data/seisbench"
+    os.environ["SEISBENCH_CACHE_ROOT"] = root
     import numpy as np
     import pandas as pd
     import seisbench.data as sbd
@@ -343,15 +343,15 @@ def prepare_shard(name: str, shard: int, start: int, stop: int):
 
 
 @app.function(image=image, volumes={"/data": volume}, timeout=8 * 3600, cpu=2, memory=16384)
-def prepare(name: str = "ETHZ", per_shard: int = 10000):
+def prepare(name: str = "ETHZ", per_shard: int = 10000, root: str = "/data/seisbench"):
     import os
 
-    os.environ["SEISBENCH_CACHE_ROOT"] = "/data/seisbench"
+    os.environ["SEISBENCH_CACHE_ROOT"] = root
     import pandas as pd
     import seisbench.data as sbd
 
     count = len(getattr(sbd, name)())
-    jobs = [(name, i, s, s + per_shard) for i, s in enumerate(range(0, count, per_shard))]
+    jobs = [(name, i, s, s + per_shard, root) for i, s in enumerate(range(0, count, per_shard))]
     print(f"{name}: {count} traces in {len(jobs)} shards", flush=True)
     for shard, message in prepare_shard.starmap(jobs, order_outputs=False):
         print(f"{name} shard {shard}: {message}", flush=True)
@@ -1116,3 +1116,78 @@ def speed():
             f"SPEED {label}: {rate:.2f} steps/s, {memory:.1f} GB, loss {float(loss):.3f}, output gap {losses[label]:.1e}",
             flush=True,
         )
+
+
+@app.function(image=image, volumes={"/data": volume}, timeout=8 * 3600, cpu=4, memory=16384, ephemeral_disk=600 * 1024)
+def fetch_parts(folder: str, root: str = "/data/fast", connections: int = 6, part_mb: int = 256):
+    """Download one SeisBench folder from the GFZ mirror in parts, over a few connections.
+
+    Every part must come back with exactly the requested bytes, and the file must open and read as HDF5.
+    """
+    import os
+    import shutil
+    import time
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    import h5py
+    import numpy as np
+
+    base = f"https://seisbench.gfz-potsdam.de/mirror/datasets/{folder}"
+    target = Path(root) / "datasets" / folder
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("metadata.csv", "waveforms.hdf5"):
+        if (target / name).exists():
+            print(f"{folder}/{name} is already there", flush=True)
+            continue
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/{name}", method="HEAD"), timeout=60) as reply:
+            size = int(reply.headers["Content-Length"])
+        local = Path("/tmp") / f"{folder}_{name}"
+        with open(local, "wb") as handle:
+            handle.truncate(size)
+        descriptor, step = os.open(local, os.O_WRONLY), part_mb * 2**20
+
+        def get(start, size=size, name=name, descriptor=descriptor):
+            stop = min(start + step, size)
+            for attempt in range(6):
+                try:
+                    request = urllib.request.Request(f"{base}/{name}", headers={"Range": f"bytes={start}-{stop - 1}"})
+                    at = start
+                    with urllib.request.urlopen(request, timeout=120) as reply:
+                        if reply.status != 206:
+                            raise OSError(f"status {reply.status}")
+                        while block := reply.read(4 * 2**20):
+                            os.pwrite(descriptor, block, at)
+                            at += len(block)
+                    if at != stop:
+                        raise OSError(f"{at - start} bytes of {stop - start}")
+                    return stop - start
+                except OSError as error:
+                    print(f"part at {start}: {error}, attempt {attempt + 1}", flush=True)
+                    time.sleep(5 * (attempt + 1))
+            raise RuntimeError(f"part at {start} failed")
+
+        began, done, told = time.time(), 0, 0.0
+        with ThreadPoolExecutor(connections) as pool:
+            for job in as_completed([pool.submit(get, at) for at in range(0, size, step)]):
+                done += job.result()
+                if time.time() - told > 60 or done == size:
+                    told = time.time()
+                    rate = done / (told - began) / 1e6
+                    left = (size - done) / rate / 6e7
+                    print(
+                        f"{folder}/{name}: {done / 1e9:.1f} of {size / 1e9:.1f} GB, {rate:.0f} MB/s, {left:.0f} min left",
+                        flush=True,
+                    )
+        os.close(descriptor)
+        if name.endswith("hdf5"):
+            with h5py.File(local) as file:
+                keys = list(file["data"].keys())
+                for key in np.random.default_rng(0).choice(keys, size=min(50, len(keys)), replace=False):
+                    if not np.isfinite(file["data"][key][:4]).all():
+                        raise RuntimeError(f"unreadable block {key}")
+                print(f"{folder}: {len(keys)} blocks, 50 read back", flush=True)
+        shutil.copyfile(local, target / name)
+        local.unlink()
+        volume.commit()
+    print(f"PARTS DONE {folder}", flush=True)

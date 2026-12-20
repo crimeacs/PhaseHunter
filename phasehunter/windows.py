@@ -63,6 +63,9 @@ class Prepared:
     def __init__(self, folder: str | Path, split: str | None):
         self.folder = Path(folder)
         index = pd.read_parquet(self.folder / "index.parquet")
+        # pick-benchmark numbers traces by their place among the dev and test traces, in dataset order
+        judged = index["split"].isin(["dev", "test"])
+        index["target_idx"] = (judged.cumsum() - 1).where(judged, -1)
         if split is not None:
             index = index[index["split"] == split]
         index = index.reset_index(drop=True)

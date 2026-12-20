@@ -18,13 +18,29 @@ def context_start(start: int, stop: int, samples: int, length: int) -> int:
     return int(np.clip(begin, 0, max(samples - length, 0)))
 
 
+def match_targets(index: pd.DataFrame, table: pd.DataFrame) -> np.ndarray:
+    """Row of `index` for every target, or -1.
+
+    Position and name must agree. A name alone is accepted only when a single trace carries it: INSTANCE
+    uses the same names in its earthquake and noise files.
+    """
+    place = pd.Series(np.arange(len(index)), index=index["target_idx"].to_numpy())
+    by_place = table["trace_idx"].map(place[place.index >= 0]).fillna(-1).astype(int).to_numpy()
+    names = index["trace_name"].to_numpy()
+    agree = (by_place >= 0) & (names[by_place] == table["trace_name"].to_numpy())
+    unique = index["trace_name"].drop_duplicates(keep=False)
+    by_name = (
+        table["trace_name"].map(pd.Series(unique.index, index=unique.to_numpy())).fillna(-1).astype(int).to_numpy()
+    )
+    return np.where(agree, by_place, by_name)
+
+
 class Targets(torch.utils.data.Dataset):
     def __init__(self, data: Prepared, table: pd.DataFrame, length: int = 3000):
-        row = {name: i for i, name in enumerate(data.index["trace_name"])}
-        found = table["trace_name"].isin(row)
-        self.missing = int((~found).sum())
-        self.table = table[found].reset_index(drop=True)
-        self.rows = self.table["trace_name"].map(row).to_numpy()
+        rows = match_targets(data.index, table)
+        self.missing = int((rows < 0).sum())
+        self.table = table[rows >= 0].reset_index(drop=True)
+        self.rows = rows[rows >= 0]
         self.data, self.length = data, length
         self.start = self.table["start_sample"].to_numpy().astype(int)
         self.stop = self.table["end_sample"].to_numpy().astype(int)

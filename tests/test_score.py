@@ -1,7 +1,8 @@
 import numpy as np
+import pandas as pd
 import torch
 
-from phasehunter.score import auc, context_start, onset_scores, restrict, summarise
+from phasehunter.score import auc, context_start, match_targets, onset_scores, restrict, summarise
 
 
 def test_context_never_depends_on_the_pick_and_stays_in_the_trace():
@@ -35,3 +36,15 @@ def test_rmse_keeps_the_bias_as_the_benchmark_does():
 def test_auc():
     assert auc(np.array([2, 3]), np.array([0, 1])) == 1
     assert auc(np.ones(4), np.ones(3)) == 0.5
+
+
+def test_targets_with_repeated_names_go_to_the_right_trace():
+    index = pd.DataFrame({"trace_name": ["a", "b", "a", "c"], "target_idx": [0, 1, 2, 3]})
+    table = pd.DataFrame({"trace_name": ["a", "a", "b", "c", "zzz"], "trace_idx": [2, 0, 1, 3, 1]})
+    assert match_targets(index, table).tolist() == [2, 0, 1, 3, -1]
+
+
+def test_shifted_numbering_falls_back_to_unique_names_only():
+    index = pd.DataFrame({"trace_name": ["a", "b", "a", "c"], "target_idx": [1, 2, 3, 4]})
+    table = pd.DataFrame({"trace_name": ["a", "b", "c"], "trace_idx": [0, 1, 3]})
+    assert match_targets(index, table).tolist() == [-1, 1, 3]
