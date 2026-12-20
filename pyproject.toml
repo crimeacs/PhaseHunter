@@ -12,7 +12,7 @@ dependencies = ["numpy", "scipy", "pandas", "torch>=2.1"]
 
 [project.optional-dependencies]
 data = ["pyarrow", "obspy"]
-dev = ["pytest", "ruff", "pyarrow"]
+dev = ["pytest", "ruff", "pyarrow", "obspy"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["phasehunter"]

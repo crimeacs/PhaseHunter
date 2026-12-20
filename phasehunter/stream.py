@@ -98,3 +98,61 @@ def pick_array(
                 mine.append(pick)
         kept += mine
     return sorted(kept, key=lambda q: q.time)
+
+
+def load(path, device: str = "cpu") -> PhaseHunterNet:
+    """A trained network from a checkpoint file written by this repository."""
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    net = PhaseHunterNet(**saved["config"])
+    net.load_state_dict(saved["model"])
+    return net.eval().to(device)
+
+
+def pick_stream(net: PhaseHunterNet, stream, **options) -> list[dict]:
+    """Pick an ObsPy Stream: any stations, any sampling rate, gaps allowed.
+
+    Traces are grouped by network, station, location and instrument, resampled to the network's rate and put
+    in Z, N, E order (1 and 2 stand in for N and E). A missing horizontal is filled with zeros, which the
+    network has seen in training. Options go to `pick_array`. Times in the result are UTCDateTime.
+    """
+    from obspy import Stream
+
+    groups: dict[tuple, dict] = {}
+    for trace in stream:
+        code = trace.stats
+        channel = {"1": "N", "2": "E"}.get(code.channel[-1:], code.channel[-1:])
+        if channel in "ZNE" and channel and len(trace):
+            key = (code.network, code.station, code.location, code.channel[:-1])
+            groups.setdefault(key, {}).setdefault(channel, []).append(trace)
+    out = []
+    for key, channels in sorted(groups.items()):
+        if "Z" not in channels:
+            continue
+        parts = Stream([t.copy() for traces in channels.values() for t in traces])
+        start = min(t.stats.starttime for t in parts)
+        samples = round((max(t.stats.endtime for t in parts) - start) * net.rate) + 1
+        data = np.zeros((3, samples), dtype=np.float32)
+        for row, channel in enumerate("ZNE"):
+            for trace in channels.get(channel, []):
+                for piece in trace.copy().split() if np.ma.isMaskedArray(trace.data) else [trace.copy()]:
+                    piece.detrend("demean")  # per piece, so a gap does not become a step
+                    if abs(piece.stats.sampling_rate - net.rate) > 1e-6:
+                        piece.resample(net.rate)
+                    at = round((piece.stats.starttime - start) * net.rate)
+                    values = np.asarray(piece.data, dtype=np.float32)[: samples - at]
+                    data[row, at : at + len(values)] = values
+        for pick in pick_array(net, data, **options):
+            out.append(
+                {
+                    "network": key[0],
+                    "station": key[1],
+                    "location": key[2],
+                    "phase": pick.phase,
+                    "time": start + pick.time,
+                    "std": pick.std,
+                    "low": start + pick.low,
+                    "high": start + pick.high,
+                    "probability": pick.probability,
+                }
+            )
+    return sorted(out, key=lambda q: q["time"])
