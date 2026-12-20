@@ -68,7 +68,27 @@ model = PhaseHunter.load_from_checkpoint("ckpts/30s_STEAD_decay-epoch=196.ckpt")
 predictions = model.process_continuous_waveform(stream)   # exactly three components
 ```
 
-<!-- AUDIT -->
+### What we found when we checked it
+
+We ran the published checkpoints on test recordings from their own datasets, next to PhaseNet. Errors are mean absolute errors.
+
+| | STEAD model | ETHZ model | Expected |
+|---|---|---|---|
+| P error, onset 1.2 s into the window | 0.05 s | 0.04 s | |
+| P error, onset 5 s into the window | 0.05 s | 4.02 s | same as above |
+| True P time within one stated standard deviation | 12 to 29% | 16% at best | about 68% |
+| Noise accepted when 95% of earthquakes are kept | 1% | 3% | |
+
+- **Place in the window.** The ETHZ model only works when the P wave comes about a second after the window starts. Training
+  never showed it anything else. STEAD records are too short to test onsets later than 8 s.
+- **Error bars.** They are several times too narrow in both models. They do rank picks: a wider spread means a larger error
+  on STEAD, and the spread separates noise from earthquakes well.
+- **Continuous data.** `process_continuous_waveform` removed the mean across components instead of over time, so the network
+  saw input unlike its training data.
+
+The code is repaired: onsets now fall anywhere in the window, the random band-pass and the rotation do what their names say,
+and continuous picking prepares data as training does. Each repair has a test in `tests/test_legacy.py`. The published weights
+were trained before these repairs and are unchanged, so the limits in the table still apply to them.
 
 ## Citation and contact
 
