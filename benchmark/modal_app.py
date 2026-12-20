@@ -129,38 +129,28 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
     PhaseNet (SeisBench weights) is run on the same windows.
     """
     import json
-    import os
+    import sys
 
-    os.environ["SEISBENCH_CACHE_ROOT"] = "/data/seisbench"
+    sys.path.insert(0, "/repo")
     import numpy as np
-    import seisbench.data as sbd
     import seisbench.models as sbm
     import torch
     from scipy.stats import spearmanr
 
+    from phasehunter.windows import Prepared
+
     rng = np.random.default_rng(seed)
     device = torch.device("cuda")
-    data = getattr(sbd, dataset)(sampling_rate=100)
-    meta = data.metadata
-    # first labelled arrival of each phase, whatever the dataset calls it (P, Pg, Pn, S1, ...)
-    p_col, s_col = "first_P", "first_S"
-    for column, phase in ((p_col, "P"), (s_col, "S")):
-        named = [c for c, kind in PHASE_COLUMNS.items() if kind == phase and c in meta]
-        meta[column] = meta[named].min(axis=1)
-    test = meta["split"] == "test"
-    has = meta[p_col].notna() & meta[s_col].notna()
-    events = rng.choice(np.flatnonzero((test & has).to_numpy()), size=n_events, replace=False)
-    noise_mask = test & meta[p_col].isna()
-    if "trace_category" in meta:
-        noise_mask &= meta["trace_category"] == "noise"
-    noise = np.flatnonzero(noise_mask.to_numpy())
-    noise = rng.choice(noise, size=min(n_noise, len(noise)), replace=False) if len(noise) else noise
-    print(f"{dataset}: {int(test.sum())} test traces, {len(events)} events and {len(noise)} noise used", flush=True)
-    print(
-        "P sample percentiles",
-        np.percentile(meta.loc[test & has, p_col], [1, 5, 25, 50, 75, 95, 99]).tolist(),
-        flush=True,
-    )
+    # Prepared data: waveforms and arrivals both at 100 Hz. The dataset's own metadata counts samples at
+    # each trace's original rate, which put the windows of the first version of this audit in the wrong place.
+    local = _localise([dataset], ["test"])
+    data = Prepared(local / dataset, "test")
+    first = [{k: min((a[0] for a in arr if a[1] == k), default=None) for k in "PS"} for arr in data.arrivals]
+    both = np.flatnonzero([f["P"] is not None and f["S"] is not None for f in first])
+    events = rng.choice(both, size=min(n_events, len(both)), replace=False)
+    quiet = _targets(local, dataset, "test", "1")
+    quiet = [quiet[i][0].numpy() for i in np.flatnonzero(quiet.table["trace_type"] == "noise")[:n_noise]]
+    print(f"{dataset}: {len(data)} test traces, {len(events)} events and {len(quiet)} noise windows used", flush=True)
 
     model = _load_paper_model(
         "30s_STEAD_decay-epoch=196.ckpt" if dataset == "STEAD" else "30s_ETHZ_decay-epoch=187.ckpt"
@@ -170,14 +160,14 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
     order = phasenet.component_order
 
     positions = [1.2, 3.0, 5.0, 8.0, 12.0, 18.0, 24.0]
-    result = {"dataset": dataset, "positions": {}, "n_events": len(events), "n_noise": len(noise)}
+    result = {"dataset": dataset, "positions": {}, "n_events": len(events), "n_noise": len(quiet)}
     store = {}
     for position in positions:
         offset = int(position * 100)
         windows, truth, keep = [], [], []
         for index in events:
-            wave = data.get_waveforms(int(index))  # stored component order, as in training
-            p, s = float(meta[p_col].iloc[index]), float(meta[s_col].iloc[index])
+            wave = data.wave(index).T
+            p, s = first[index]["P"], first[index]["S"]
             start = int(round(p)) - offset
             if start < 0 or start + 3000 > wave.shape[-1]:
                 continue
@@ -215,15 +205,14 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
             }
         # PhaseNet on the same windows: the sample where each phase probability peaks.
         x = torch.as_tensor(windows, dtype=torch.float32, device=device)
-        if order != data.component_order:
-            x = x[:, [data.component_order.index(c) for c in order]]
+        x = x[:, ["ZNE".index(c) for c in order]]
         probs = []
         with torch.no_grad():
             for start in range(0, len(x), 256):
                 batch = x[start : start + 256, :, :3001]
                 batch = torch.nn.functional.pad(batch, (0, 3001 - batch.shape[-1]))
                 batch = batch - batch.mean(-1, keepdim=True)
-                batch = batch / batch.std(-1, keepdim=True).clamp_min(1e-9)
+                batch = batch / batch.abs().amax((-1, -2), keepdim=True).clamp_min(1e-9)
                 probs.append(phasenet(batch).cpu().numpy())
         probs = np.concatenate(probs)
         for k, phase in enumerate("PS"):
@@ -237,6 +226,9 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
                 "within_0.5s": float((np.abs(err) < 0.5).mean()),
                 "mean_peak": float(channel.max(-1)[ok].mean()),
             }
+        found = entry["phasenet_P"]["within_0.5s"]
+        if found < 0.8:  # PhaseNet is known to work on this data, so a failure here is a broken harness
+            raise RuntimeError(f"PhaseNet finds only {found:.0%} of P at {position} s: check the windows")
         result["positions"][str(position)] = entry
         store[position] = (keep, mean, std)
         print(position, json.dumps(entry), flush=True)
@@ -259,15 +251,8 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
         print("shift", json.dumps(result["shift_consistency_P"]), flush=True)
 
     # Windows with no earthquake.
-    if len(noise):
-        windows = []
-        for index in noise:
-            wave = data.get_waveforms(int(index))
-            if wave.shape[-1] < 3000:
-                continue
-            start = int(rng.integers(0, wave.shape[-1] - 3000 + 1))
-            windows.append(_prepare(wave[:, start : start + 3000].astype(np.float64)))
-        windows = np.stack(windows)
+    if quiet:
+        windows = np.stack([_prepare(w.astype(np.float64)) for w in quiet])
         members = _paper_predict(model, windows, device)
         mean, std = members.mean(1), members.std(1)
         ref = store[1.2] if 1.2 in store else next(iter(store.values()))
@@ -497,6 +482,7 @@ def train(
     lr: float = 1e-3,
     scale: float = 1.0,
     steps_per_eval: int = 2000,
+    compiled: bool = True,
 ):
     """Train for a fixed number of GPU hours; the cosine schedule follows the clock, so it always completes."""
     import copy
@@ -526,6 +512,7 @@ def train(
     widths = tuple(int(round(w * scale / 8) * 8) for w in (32, 48, 64, 96, 160))
     net = PhaseHunterNet(widths=widths).to(device)
     ema = copy.deepcopy(net).eval().requires_grad_(False)
+    forward = torch.compile(net) if compiled else net  # shares its weights with net
     parameters = sum(p.numel() for p in net.parameters())
     decay = [p for p in net.parameters() if p.ndim > 1]
     plain = [p for p in net.parameters() if p.ndim <= 1]
@@ -561,7 +548,7 @@ def train(
         waited += time.time() - asked
         x, onsets, known = (t.to(device, non_blocking=True) for t in items)
         with torch.autocast("cuda", torch.bfloat16):
-            logp = net(augment(x))
+            logp = forward(augment(x))
         loss = onset_loss(logp.float(), onsets, known)
         optimiser.zero_grad(set_to_none=True)
         loss.backward()
@@ -942,3 +929,190 @@ def tasks(datasets: str = "ETHZ", runs: str = "ethz-s0", split: str = "dev", lim
             print(json.dumps(row), flush=True)
     (RESULTS / f"tasks_{split}_{tag or '-'.join(names)}.json").write_text(json.dumps(results, indent=1))
     volume.commit()
+
+
+RIDGECREST_STATIONS = "CLC,WRC2,LRL,WBM,SRT,JRC2,WCS2,WBS,CCC,MPM,WOR,SLA,DTP,TOW2"
+records = modal.Volume.from_name("sedenoss-benchmark")
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume, "/records": records.read_only()},
+    timeout=3 * 3600,
+    gpu="L40S",
+    cpu=8,
+    memory=32768,
+)
+def ridgecrest(runs: str, tolerance_s: float = 0.5, tag: str = "", quiet_start: str = "2019-07-04T08:00:00"):
+    """Analyst picks recovered in the hour after the 2019 M6.4 Ridgecrest earthquake, 14 stations.
+
+    Recall alone rewards picking everything, so every model is run at a low threshold and compared at the
+    same total number of picks, and picks in an hour before the sequence began are counted as well. Picks
+    that match no analyst pick are not called false: the catalogue is incomplete in exactly this hour.
+    """
+    import json
+    import sys
+
+    import numpy as np
+    import obspy
+    import seisbench.models as sbm
+    import torch
+
+    sys.path.insert(0, "/repo")
+    from phasehunter.stream import pick_array
+
+    device, rate = torch.device("cuda"), 100.0
+    main, quiet = obspy.UTCDateTime("2019-07-04T17:33:00"), obspy.UTCDateTime(quiet_start)
+    minutes, folder = 61, Path("/records/ridgecrest")
+    catalogue = obspy.read_events(str(folder / f"picks_{main.strftime('%Y%m%dT%H%M')}_{minutes}.xml"))
+    truth: dict[str, list] = {}
+    for event in catalogue:
+        for pk in event.picks:
+            phase = (pk.phase_hint or "")[:1].upper()
+            if (
+                phase in "PS"
+                and phase
+                and 0 <= pk.time - main < 60 * minutes
+                and pk.waveform_id.channel_code[:2] == "HH"
+            ):
+                truth.setdefault(pk.waveform_id.station_code, []).append((phase, pk.time - main))
+
+    def load(station, start):
+        stream = obspy.Stream()
+        for c in "ZNE":
+            stream += obspy.read(str(folder / f"CI{station:_<5}HH{c}___{main.year}{main.julday:03d}.ms"))
+        stream.merge(fill_value=0)
+        stream.detrend("demean")
+        stream.filter("bandpass", freqmin=1.0, freqmax=45.0, zerophase=True)
+        stream.trim(start, start + 60 * minutes, pad=True, fill_value=0)
+        return np.stack([stream.select(channel=f"HH{c}")[0].data[: int(60 * minutes * rate)] for c in "ZNE"])
+
+    floor = 0.05
+    models = {r: _load_run(r, device) for r in runs.split(",") if r}
+    for cls, weight in (
+        ("PhaseNet", "stead"),
+        ("PhaseNet", "instance"),
+        ("PhaseNet", "original"),
+        ("EQTransformer", "stead"),
+        ("EQTransformer", "original"),
+    ):
+        models[f"{cls}/{weight}"] = getattr(sbm, cls).from_pretrained(weight).eval().to(device)
+
+    def pick(model, data):
+        if hasattr(model, "classify"):
+            traces = [
+                obspy.Trace(
+                    np.ascontiguousarray(data[i], np.float32),
+                    dict(network="CI", station="X", channel=f"HH{c}", sampling_rate=rate, starttime=main),
+                )
+                for i, c in enumerate("ZNE")
+            ]
+            limits = dict(P_threshold=floor, S_threshold=floor)
+            if "EQT" in type(model).__name__:
+                limits["detection_threshold"] = floor
+            found = model.classify(obspy.Stream(traces), **limits).picks
+            return [(k.phase, k.peak_time - main, float(k.peak_value)) for k in found if k.phase in ("P", "S")]
+        return [(k.phase, k.time, k.probability) for k in pick_array(model, data, threshold=floor)]
+
+    def merged(picks):
+        kept = []
+        for q in sorted(picks, key=lambda q: -q[2]):
+            if all(q[0] != k[0] or abs(q[1] - k[1]) > tolerance_s for k in kept):
+                kept.append(q)
+        return kept
+
+    result = {name: dict(value=[], analyst=[], quiet=[], error=[]) for name in models}
+    for station in RIDGECREST_STATIONS.split(","):
+        busy, calm = load(station, main), load(station, quiet)
+        for name, model in models.items():
+            found = merged(pick(model, busy))
+            r = result[name]
+            r["value"] += [q[2] for q in found]
+            r["quiet"] += [q[2] for q in merged(pick(model, calm))]
+            for phase, t in truth.get(station, []):
+                near = [q for q in found if q[0] == phase and abs(q[1] - t) <= tolerance_s]
+                best = max(near, key=lambda q: q[2], default=None)
+                r["analyst"].append(best[2] if best else -1.0)
+                r["error"].append((phase, best[1] - t, best[2]) if best else (phase, None, -1.0))
+        print(
+            station,
+            len(truth.get(station, [])),
+            "analyst picks",
+            {n: len(r["value"]) for n, r in result.items()},
+            flush=True,
+        )
+
+    out = {}
+    for name, r in result.items():
+        value, analyst, calm = (np.array(r[k]) for k in ("value", "analyst", "quiet"))
+        row = dict(analyst_picks=len(analyst), at_budget={}, at_threshold={})
+        for budget in (1500, 2000, 3000, 4000, 6000):
+            if len(value) >= budget:
+                cut = np.sort(value)[-budget]
+                row["at_budget"][budget] = dict(
+                    recall=float((analyst >= cut).mean()), quiet_picks=int((calm >= cut).sum()), threshold=float(cut)
+                )
+        for cut in (0.1, 0.3, 0.5):
+            row["at_threshold"][cut] = dict(
+                picks=int((value >= cut).sum()),
+                recall=float((analyst >= cut).mean()),
+                quiet_picks=int((calm >= cut).sum()),
+            )
+        for phase in "PS":
+            e = np.array([x[1] for x in r["error"] if x[0] == phase and x[1] is not None and x[2] >= 0.3])
+            row[f"mae_{phase}"] = float(np.abs(e).mean()) if len(e) else None
+        out[name] = row
+        print("RESULT", name, json.dumps(row), flush=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / f"ridgecrest{tag and '_' + tag}.json").write_text(json.dumps(out, indent=1))
+    volume.commit()
+
+
+@app.function(image=image, timeout=1800, gpu="L40S", cpu=8, memory=32768)
+def speed():
+    """Training steps per second, plain and compiled, with nothing else on the machine."""
+    import copy
+    import sys
+    import time
+
+    import torch
+
+    sys.path.insert(0, "/repo")
+    from phasehunter.net import PhaseHunterNet, onset_loss
+    from phasehunter.windows import augment
+
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cudnn.benchmark = True
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    start = PhaseHunterNet().to(device)
+    x = torch.randn(256, 3, 3000, device=device)
+    onsets = torch.full((256, 2, 4), float("nan"), device=device)
+    onsets[:, :, 0] = 1500
+    known = torch.ones(256, 2, dtype=torch.bool, device=device)
+    losses = {}
+    for label in ("plain", "compiled", "plain again"):
+        net = copy.deepcopy(start)
+        forward = torch.compile(net) if label == "compiled" else net
+        optimiser = torch.optim.AdamW(net.parameters(), lr=1e-4, fused=True)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            net.eval()
+            a, b = net(x[:32]), forward(x[:32])
+            losses[label] = float((a.exp() - b.exp()).abs().max())
+            net.train()
+        for i in range(230):
+            if i == 30:
+                torch.cuda.synchronize()
+                began = time.time()
+            with torch.autocast("cuda", torch.bfloat16):
+                logp = forward(augment(x))
+            loss = onset_loss(logp.float(), onsets, known)
+            optimiser.zero_grad(set_to_none=True)
+            loss.backward()
+            optimiser.step()
+        torch.cuda.synchronize()
+        rate, memory = 200 / (time.time() - began), torch.cuda.max_memory_allocated() / 1e9
+        print(
+            f"SPEED {label}: {rate:.2f} steps/s, {memory:.1f} GB, loss {float(loss):.3f}, output gap {losses[label]:.1e}",
+            flush=True,
+        )

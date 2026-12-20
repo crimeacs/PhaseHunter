@@ -101,13 +101,19 @@ class TrainingWindows(Dataset):
         rng = np.random.default_rng((self.epoch, item))
         which = int(rng.choice(len(self.datasets), p=self.weights))
         data = self.datasets[which]
-        use_noise = len(self.noises[which]) and rng.random() < self.noise_share
+        quiet = rng.random() < self.noise_share
+        use_noise = quiet and len(self.noises[which]) > 0
         row = int(rng.choice(self.noises[which] if use_noise else self.events[which]))
         arrivals, samples = data.arrivals[row], int(data.samples[row])
         anchor = None
         if arrivals and rng.random() < 0.95:  # the other 5% are cut anywhere in the trace
             anchor = arrivals[int(rng.integers(len(arrivals)))][0]
         start = place_window(samples, self.length, anchor, rng)
+        if quiet and arrivals:
+            # no noise recordings in this dataset: use the stretch before the first arrival if it is long enough
+            room = int(min(a[0] for a in arrivals)) - 50 - self.length
+            if room >= 0:
+                start = int(rng.integers(0, room + 1))
         onsets, known = label_window(arrivals, start, start + self.length, bool(use_noise))
         return (
             torch.from_numpy(cut(data.wave(row), start, self.length)),

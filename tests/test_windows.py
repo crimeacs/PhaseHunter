@@ -84,3 +84,15 @@ def test_training_window_label_points_at_the_spike(folder):
             seen += 1
             assert int(x[0].argmax()) == int(onsets[0, 0])
     assert seen > 100
+
+
+def test_datasets_without_noise_learn_silence_from_before_the_first_arrival(tmp_path):
+    wave = np.zeros((9000, 3), dtype=np.float16)
+    wave[6000:] = 1
+    row = {"shard": 0, "offset": 0, "samples": 9000, "split": "train", "category": ""}
+    pd.DataFrame([row | {"arrivals": json.dumps([(6000.0, "P", "P")])}]).to_parquet(tmp_path / "index.parquet")
+    np.save(tmp_path / "0000.npy", wave)
+    data = TrainingWindows([Prepared(tmp_path, "train")], [1], size=200, noise_share=1.0)
+    for i in range(200):
+        x, onsets, known = data[i]
+        assert x.abs().max() == 0 and torch.isnan(onsets).all() and known.all()
