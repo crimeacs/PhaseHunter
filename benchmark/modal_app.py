@@ -142,8 +142,11 @@ def audit_paper(dataset: str = "STEAD", n_events: int = 4000, n_noise: int = 200
     device = torch.device("cuda")
     data = getattr(sbd, dataset)(sampling_rate=100)
     meta = data.metadata
-    p_col = "trace_p_arrival_sample" if "trace_p_arrival_sample" in meta else "trace_P_arrival_sample"
-    s_col = "trace_s_arrival_sample" if "trace_s_arrival_sample" in meta else "trace_S_arrival_sample"
+    # first labelled arrival of each phase, whatever the dataset calls it (P, Pg, Pn, S1, ...)
+    p_col, s_col = "first_P", "first_S"
+    for column, phase in ((p_col, "P"), (s_col, "S")):
+        named = [c for c, kind in PHASE_COLUMNS.items() if kind == phase and c in meta]
+        meta[column] = meta[named].min(axis=1)
     test = meta["split"] == "test"
     has = meta[p_col].notna() & meta[s_col].notna()
     events = rng.choice(np.flatnonzero((test & has).to_numpy()), size=n_events, replace=False)
@@ -545,7 +548,7 @@ def train(
             windows, batch_size=batch, sampler=order, num_workers=15, pin_memory=True, prefetch_factor=6
         )
     )
-    began, step, best, total, seen = time.time(), 0, math.inf, 0.0, 0
+    began, step, best, total, seen, waited = time.time(), 0, math.inf, 0.0, 0, 0.0
     budget, warmup = hours * 3600, 1000
     while True:
         elapsed = time.time() - began
@@ -553,7 +556,10 @@ def train(
         rate = lr * min(1, (step + 1) / warmup) * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress)))
         for group in optimiser.param_groups:
             group["lr"] = rate
-        x, onsets, known = (t.to(device, non_blocking=True) for t in next(loader))
+        asked = time.time()
+        items = next(loader)
+        waited += time.time() - asked
+        x, onsets, known = (t.to(device, non_blocking=True) for t in items)
         with torch.autocast("cuda", torch.bfloat16):
             logp = net(augment(x))
         loss = onset_loss(logp.float(), onsets, known)
@@ -570,7 +576,13 @@ def train(
         if step % 100 == 0:
             total, seen = total + float(loss), seen + 1
         if step % steps_per_eval == 0 or progress >= 1:
-            row = dict(step=step, hours=(time.time() - began) / 3600, loss=total / max(seen, 1), lr=rate)
+            row = dict(
+                step=step,
+                hours=(time.time() - began) / 3600,
+                loss=total / max(seen, 1),
+                lr=rate,
+                waiting=waited / max(elapsed, 1e-9),
+            )
             total, seen = 0.0, 0
             score = []
             for n, t in dev.items():
@@ -584,7 +596,8 @@ def train(
                 for n in dev
             }
             print(
-                f"step {step} {row['hours']:.2f} h loss {row['loss']:.3f} score {row['score']:.4f} {short}", flush=True
+                f"step {step} {row['hours']:.2f} h loss {row['loss']:.3f} score {row['score']:.4f} data wait {row['waiting']:.0%} {short}",
+                flush=True,
             )
             payload = dict(model=ema.state_dict(), config=net.config, training=config, step=step, score=row["score"])
             torch.save(payload, run / "last.pt")
@@ -802,4 +815,130 @@ def compare(datasets: str = "ETHZ", runs: str = "smoke-ethz", split: str = "dev"
                 print(json.dumps(row), flush=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / f"compare_{split}_{tag or '-'.join(names)}.json").write_text(json.dumps(rows, indent=1))
+    volume.commit()
+
+
+def _phase_curves(kind, model, x):
+    """(n, 2, samples) onset curve for P and S, and a per-window event score, from raw ZNE windows on the GPU."""
+    import torch
+
+    if kind == "ours":
+        with torch.autocast("cuda", torch.bfloat16):
+            logp = model(x)
+        # the chance that at least one phase has an onset here, kept in logs so that ties stay rare
+        return logp[..., :-1].float().exp(), -logp[..., -1].float().sum(-1)
+    x = x[:, ["ZNE".index(c) for c in model.component_order]]
+    x = x - x.mean(-1, keepdim=True)
+    peak = getattr(model, "norm", "peak") == "peak"
+    amp = x.abs().amax((-1, -2), keepdim=True) if peak else x.std((-1, -2), keepdim=True)
+    y = model(x / amp.clamp_min(1e-10))
+    if kind == "EQTransformer":
+        return torch.stack((y[1], y[2]), 1), y[0]
+    return y[:, [model.labels.index("P"), model.labels.index("S")]], 1 - y[:, model.labels.index("N")]
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    timeout=4 * 3600,
+    gpu="L40S",
+    cpu=16,
+    memory=131072,
+    ephemeral_disk=800 * 1024,
+)
+def tasks(datasets: str = "ETHZ", runs: str = "ethz-s0", split: str = "dev", limit: int = 60000, tag: str = ""):
+    """Benchmark task 1 (event or noise, AUC) and task 2 (P or S, MCC), plus the moved-onset test.
+
+    Moved onset: the same traces cut so that P sits 1.5 to 27 s into a 30 s window. An honest picker does
+    not care. Thresholds (task 2, noise rejection) are always chosen on dev.
+    """
+    import json
+    import sys
+
+    import numpy as np
+    import seisbench.models as sbm
+    import torch
+
+    sys.path.insert(0, "/repo")
+    from phasehunter.score import auc, onset_scores
+    from phasehunter.windows import Prepared, cut
+
+    device, names, results = torch.device("cuda"), datasets.split(","), []
+    local = _localise(names, sorted({"dev", split}))
+
+    def mcc(label, guess):
+        tp, tn = np.sum(label & guess), np.sum(~label & ~guess)
+        fp, fn = np.sum(~label & guess), np.sum(label & ~guess)
+        bottom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
+        return float((float(tp) * float(tn) - float(fp) * float(fn)) / bottom) if bottom else 0.0
+
+    def scores(kind, model, targets):
+        targets.length = 3000 if kind == "ours" else model.in_samples
+        event, p_peak, s_peak = [], [], []
+        for x, _, low, high in torch.utils.data.DataLoader(targets, batch_size=512, num_workers=15):
+            with torch.no_grad():
+                curve, seen = _phase_curves(kind, model, x.to(device))
+            t = torch.arange(curve.shape[-1], device=device)
+            hold = (t >= low.to(device)[:, None]) & (t < high.to(device)[:, None])
+            part = (curve * hold[:, None]).float()
+            own = part.sum(-1) if kind == "ours" else part.amax(-1)
+            p_peak.append(own[:, 0].cpu().numpy())
+            s_peak.append(own[:, 1].cpu().numpy())
+            event.append((seen if kind == "ours" else (seen * hold).amax(-1)).float().cpu().numpy())
+        return np.concatenate(event), np.concatenate(p_peak), np.concatenate(s_peak)
+
+    for n in names:
+        models = [(r, "ours", _load_run(r, device)) for r in runs.split(",") if r]
+        for cls in ("PhaseNet", "EQTransformer"):
+            models.append((cls, cls, getattr(sbm, cls).from_pretrained(TARGET_NAMES[n]).eval().to(device)))
+        data = Prepared(local / n, split)
+        # one fixed set of traces for which every position fits a 60 s context
+        usable = []
+        for i, arrivals in enumerate(data.arrivals):
+            p = [a[0] for a in arrivals if a[1] == "P"]
+            if len(p) == 1 and p[0] >= 2750 and data.samples[i] - p[0] >= 2900:
+                usable.append((i, p[0]))
+        usable = [usable[j] for j in np.random.default_rng(0).permutation(len(usable))[:3000]]
+        for label, kind, model in models:
+            row = dict(dataset=n, model=label, split=split)
+            found = {}
+            for which in {"dev", split}:
+                t1 = _targets(local, n, which, "1", limit)
+                event, _, _ = scores(kind, model, t1)
+                found[which, 1] = (t1.table["trace_type"].to_numpy() == "earthquake", event)
+                t2 = _targets(local, n, which, "23", limit)
+                _, p, s = scores(kind, model, t2)
+                found[which, 2] = (t2.table["phase_label"].to_numpy() == "P", np.log((p + 1e-9) / (s + 1e-9)))
+            label1, value1 = found[split, 1]
+            row["detection_auc"] = auc(value1[label1], value1[~label1]) if (~label1).any() else None
+            keep95 = np.quantile(found["dev", 1][1][found["dev", 1][0]], 0.05)
+            row["events_kept"], row["noise_rejected"] = float((value1[label1] >= keep95).mean()), None
+            if (~label1).any():
+                row["noise_rejected"] = float((value1[~label1] < keep95).mean())
+            dev_label, dev_value = found["dev", 2]
+            cuts = np.quantile(dev_value, np.linspace(0.01, 0.99, 99))
+            best = cuts[int(np.argmax([mcc(dev_label, dev_value > c) for c in cuts]))]
+            row["phase_mcc"] = mcc(found[split, 2][0], found[split, 2][1] > best)
+            row["moved"] = {}
+            if len(usable) >= 200:
+                length, residual = (3000 if kind == "ours" else model.in_samples), {}
+                for place in (1.5, 5, 10, 15, 20, 25, 27):
+                    errors = []
+                    for at in range(0, len(usable), 256):
+                        some = usable[at : at + 256]
+                        starts = [int(round(p - 100 * place)) for _, p in some]
+                        # EQTransformer reads 60 s: the same 30 s plus what follows, as far as the trace goes
+                        x = np.stack([cut(data.wave(i), b, 3000) for (i, _), b in zip(some, starts)])
+                        x = np.pad(x, ((0, 0), (0, 0), (0, length - 3000)))
+                        with torch.no_grad():
+                            curve, _ = _phase_curves(kind, model, torch.from_numpy(x).to(device))
+                        pick = curve[:, 0, :3000].argmax(-1).cpu().numpy()
+                        errors.append((pick + np.array(starts) - np.array([p for _, p in some])) / 100)
+                    residual[place] = np.concatenate(errors)
+                    row["moved"][str(place)] = onset_scores(residual[place])
+                stack = np.stack(list(residual.values()))
+                row["same_trace_spread"] = float(np.mean(stack.max(0) - stack.min(0) > 0.1))
+            results.append(row)
+            print(json.dumps(row), flush=True)
+    (RESULTS / f"tasks_{split}_{tag or '-'.join(names)}.json").write_text(json.dumps(results, indent=1))
     volume.commit()
