@@ -1,12 +1,31 @@
 # PhaseHunter
 
-![PhaseHunter](cover.png)
+![How PhaseHunter 1.0 reads a seismogram, from three traces to a P and an S time with intervals](docs/how-it-works.gif)
 
 PhaseHunter finds the arrival times of P and S waves in three-component seismograms and says how sure it is of each one.
 For every window it returns a probability for each sample, plus the probability that there is no arrival at all. The pick is the
 median of that distribution, and the interval comes from its spread after calibration on labelled picks.
 
 **[Watch it run live on a seismometer in Hawaii](https://crimeacs.github.io/writing/phasehunter-live/)**, in your browser.
+
+## How it works
+
+The animation shows the published weights reading one real recording: a magnitude 3.9 earthquake off the island of Hawaii on
+15 December 2026, at station HV.AIND. The rows are the network's own activations, and all of them share one time axis.
+
+1. **Input.** Thirty seconds of ground motion in three directions, at 100 samples a second. Each component loses its mean, and
+   the window is divided by its largest standard deviation.
+2. **Encoder.** Convolutions shorten the recording in four steps, from 3,000 samples to 24 steps of 1.28 seconds.
+3. **Attention.** Four attention layers compare every step with every other, so any part of the recording can inform any other part.
+   Positions are relative, so the network is not tied to one place in the window.
+4. **Decoder.** The network returns to 100 samples a second. Links from the encoder bring back the fine timing.
+5. **Output.** For P and for S, a softmax gives one probability to every sample and one to "no arrival". They add up to 1.
+6. **Pick.** The pick is the median of that distribution after calibration on labelled picks. The 68% interval comes from the
+   same distribution. In the animation it is ±0.02 s for P and ±0.03 s for S.
+
+Long recordings are read in 30-second windows that start every 10 seconds, and repeated detections are merged. The network is in
+[`phasehunter/net.py`](phasehunter/net.py), the picking in [`phasehunter/stream.py`](phasehunter/stream.py) and the calibration
+in [`phasehunter/calibration.py`](phasehunter/calibration.py).
 
 ## Results
 
@@ -131,6 +150,8 @@ from phasehunter.model import PhaseHunter   # pip install "phasehunter[legacy] @
 model = PhaseHunter.load_from_checkpoint("ckpts/30s_STEAD_decay-epoch=196.ckpt").eval()
 predictions = model.process_continuous_waveform(stream)   # exactly three components
 ```
+
+![The 2023 model: copies of the input go through four masked subnetworks, and the spread of their answers is the uncertainty](cover.png)
 
 It predicted each arrival time many times with different parts of the network masked, and took the spread as the uncertainty.
 The method is described in Williams, Beroza, Pace and Novoselov (2023), *Deep learning probabilistic regression for onset time
